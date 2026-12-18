@@ -417,7 +417,8 @@ mod tests {
             panic!("start should parse");
         };
         assert!(!options.no_update_check);
-        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start", "--no-update-check"])
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) =
+            parse_cli(&["start", "--no-update-check"])
         else {
             panic!("start --no-update-check should parse");
         };
