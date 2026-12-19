@@ -149,6 +149,10 @@ scripts/osd start
 
 Steps 2 and 3 can also be done in the app's own dialogs: `open target/OpenSkyDrive.app`.
 
+To rebuild from this checkout and replace the copy in Applications, run
+`scripts/reinstall.sh` (`--test` runs the tests first, `--yes` quits a running copy
+without asking, `--no-open` leaves it closed). Settings and the API key stay as they are.
+
 `scripts/bundle.sh` signs the app with the first code-signing identity in your keychain.
 Without one it uses an ad hoc signature, which works, but macOS then asks for the permissions
 again after every rebuild. Set `OSD_SIGN_IDENTITY` to choose an identity.
