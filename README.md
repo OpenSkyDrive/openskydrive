@@ -84,7 +84,7 @@ Real sessions, recorded on a Mac. The request is the line at the top or bottom o
 | 🖱️ **Uses the mouse and keyboard** | Clicks, drags, scrolls, types and presses shortcuts as real macOS events, one line at a time as the model thinks. |
 | ✏️ **Draws on the screen** | Circles, boxes, arrows and labels in a click-through overlay, to point at the thing instead of describing it. |
 | 🔎 **Zooms in** | Asks for an enlarged picture of small text and small targets before it clicks. |
-| ✋ **Stops when you say so** | Speak, press Escape twice, or just grab the mouse: it lets go of every key and button at once. |
+| ✋ **Stops when you say so** | Speak, or just grab the mouse: it lets go of every key and button at once. Escape twice also pauses listening until you press it again. |
 | 🔇 **Ignores noise** | A cough or a keyboard only pauses it. It carries on unless you actually said something to it. |
 | 🧾 **Keeps a log** | Every session is written to a local log, so you can see exactly what was said and done. |
 
@@ -114,7 +114,9 @@ Applications and opens it. The app then asks for two things, once:
    right page of System Settings for each.
 
 After that it is listening. Open OpenSkyDrive from Applications or Spotlight whenever you want
-it; `◉ OSD` in the menu bar stops or quits it, and pressing Escape twice stops what it is doing.
+it; `◉ OSD` in the menu bar pauses or quits it, chooses the language (English or Italian)
+and the voice, and shows what the API use has cost since it started. Pressing Escape twice
+stops what it is doing and pauses listening; pressing it twice again listens again.
 
 > Releases are not yet notarised by Apple. The command above works as it is; an app
 > downloaded in a browser is blocked by macOS until you allow it under System Settings >
@@ -167,7 +169,8 @@ While a session runs:
 
 - **Just talk.** A real request stops the assistant and gets an answer. Noise, a hum or a
   "wow" only pauses it for a moment, and it carries on where it was.
-- **Press Escape twice** to stop it without speaking.
+- **Press Escape twice** to stop it without speaking. Listening is paused (the cursor hides
+  and nothing is sent) until you press Escape twice again.
 - **Use the mouse or keyboard yourself** and the running batch of actions is abandoned.
 - **Watch the wing.** The assistant has its own cursor, shaped like the logo, with the tip
   where it clicks. It flies to where it acts and leaves a short trail, and a ring spreads

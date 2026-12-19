@@ -123,6 +123,12 @@ struct Shared {
     /// True while the assistant waits for its name (`--wake-word`): nothing from the
     /// microphone or the screen is sent.
     is_asleep: AtomicBool,
+    /// True while listening is paused with Escape twice or the menu: nothing from the
+    /// microphone or the screen is sent, and the cursor is hidden, until it is resumed.
+    is_paused: AtomicBool,
+    /// Whether the person wants the assistant's cursor, from `--no-cursor` and the menu. It
+    /// is hidden anyway while listening is paused.
+    is_cursor_wanted: AtomicBool,
     inputs: UnboundedSender<EngineInput>,
     turn: AtomicU64,
     /// Set while the executor should stop what it is doing.
@@ -130,6 +136,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// True while nothing from the microphone or the screen may leave this Mac: asleep
+    /// waiting for the wake word, or paused.
+    fn is_quiet(&self) -> bool {
+        self.is_asleep.load(Ordering::SeqCst) || self.is_paused.load(Ordering::SeqCst)
+    }
+
     fn turn(&self) -> u64 {
         self.turn.load(Ordering::SeqCst)
     }
@@ -211,13 +223,15 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             Err(error) => tracing::warn!(%error, "no session log will be written"),
         }
     }
+    let language = options.language.unwrap_or_else(crate::preferences::language);
+    let voice = options.voice.clone().unwrap_or_else(|| crate::preferences::voice(language));
     session_log::record(
         "start",
         &format!(
-            "version {} model {} voice {} picture {width}x{height} audio {} wake word {}",
+            "version {} model {} language {} voice {voice} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
             options.model,
-            options.voice,
+            language.name(),
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
         ),
@@ -256,6 +270,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         microphone_level: AtomicU32::new(0),
         is_looking: AtomicBool::new(false),
         is_asleep: AtomicBool::new(false),
+        is_paused: AtomicBool::new(false),
+        is_cursor_wanted: AtomicBool::new(!options.no_cursor),
         inputs,
         turn: AtomicU64::new(0),
         cancel,
@@ -278,25 +294,33 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
     spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
 
+    // The cost of the API use since the app started, shown in the menu.
+    let meter = Arc::new(osd_engine::cost::Meter::default());
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
         model: options.locator_model.trim().to_owned(),
+        meter: Arc::clone(&meter),
         client: LocateClient::new(),
         is_broken: AtomicBool::new(false),
         refusals: AtomicU32::new(0),
     });
+    // The language and voice chosen last, read again before each renewed session so a choice
+    // made in the menu outlives the connection it was made in.
+    let spoken = Arc::new(Mutex::new(Spoken { language, voice: voice.clone() }));
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
         settings: SessionSettings {
             instructions: instructions::build(width, height, locator.is_some()),
-            voice: options.voice.clone(),
+            voice,
+            language,
         },
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
     };
     spawn_network(
         config,
+        Arc::clone(&spoken),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
         !options.exit_when_idle,
@@ -333,6 +357,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     }
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
     let menu_executor = Arc::clone(&executor);
+    let menu_shared = Arc::clone(&shared);
     let conductor = Conductor {
         shared,
         work,
@@ -348,6 +373,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         has_started: false,
         is_reply_active: false,
         is_reply_interrupted: false,
+        meter: Arc::clone(&meter),
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
@@ -370,10 +396,56 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         mtm,
         crate::status_item::Actions {
             is_cursor_shown: std::cell::Cell::new(is_cursor_shown),
-            on_cursor_shown: Box::new(move |is_shown| {
-                session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
-                overlay.set_cursor_enabled(is_shown);
+            on_cursor_shown: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move |is_shown| {
+                    session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
+                    // The cursor's own thread shows or hides it, also while paused.
+                    shared.is_cursor_wanted.store(is_shown, Ordering::SeqCst);
+                }
             }),
+            is_paused: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.is_paused.load(Ordering::SeqCst)
+            }),
+            language: std::cell::Cell::new(language),
+            on_language: Box::new({
+                let (spoken, shared) = (Arc::clone(&spoken), Arc::clone(&menu_shared));
+                move |language| {
+                    session_log::record("language", language.name());
+                    if let Err(error) = crate::preferences::save_language(language) {
+                        tracing::warn!(%error, "could not remember the language");
+                    }
+                    let voice = crate::preferences::voice(language);
+                    let mut spoken = lock_spoken(&spoken);
+                    spoken.language = language;
+                    shared.send(EngineInput::Language(language));
+                    if spoken.voice != voice {
+                        session_log::record("voice", &voice);
+                        spoken.voice = voice;
+                        // The voice cannot change during a session, so a new one starts.
+                        shared.send(EngineInput::Renew);
+                    }
+                }
+            }),
+            current_voice: Box::new({
+                let spoken = Arc::clone(&spoken);
+                move || lock_spoken(&spoken).voice.clone()
+            }),
+            on_voice: Box::new(move |voice| {
+                let mut spoken = lock_spoken(&spoken);
+                if spoken.voice == voice {
+                    return;
+                }
+                session_log::record("voice", voice);
+                if let Err(error) = crate::preferences::save_voice(spoken.language, voice) {
+                    tracing::warn!(%error, "could not remember the voice");
+                }
+                voice.clone_into(&mut spoken.voice);
+                // The voice cannot change during a session, so a new one starts.
+                menu_shared.send(EngineInput::Renew);
+            }),
+            cost: Box::new(move || meter.summary()),
             on_stop: Box::new(move || {
                 // The conductor only stops when the process exits.
                 let _ = signals.send(Signal::StopKey);
@@ -449,6 +521,10 @@ fn start_audio(
         levels.microphone_level.store(level.to_bits(), Ordering::Relaxed);
         let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
         let samples = if is_speaking == Some(true) { vec![0; samples.len()] } else { samples };
+        // Paused, the microphone goes nowhere, not even to the wake word on this Mac.
+        if levels.is_paused.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(route) = &wake_listener {
             // The listener decides what reaches the model, and checks readiness itself.
             if let Some(listener) = route.get() {
@@ -524,17 +600,29 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
     std::thread::spawn(move || {
         let mut shown = Mood::default();
         let (mut level, mut sent_level) = (0.0, 0.0);
+        let mut is_cursor_shown = shared.is_cursor_wanted.load(Ordering::SeqCst);
         loop {
             std::thread::sleep(MOOD_INTERVAL);
-            let mood = Mood::from_signals(MoodSignals {
-                is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
-                    || shared.is_held.load(Ordering::SeqCst),
-                is_looking: shared.is_looking.load(Ordering::SeqCst),
-                is_acting: shared.is_executing.load(Ordering::SeqCst),
-                is_speaking: playback.as_ref().is_some_and(osd_audio::Playback::is_active),
-                is_thinking: shared.is_replying.load(Ordering::SeqCst)
-                    || shared.is_reply_expected.load(Ordering::SeqCst),
-            });
+            let is_paused = shared.is_paused.load(Ordering::SeqCst);
+            // A hidden cursor shows that nothing is heard while paused.
+            let should_show = shared.is_cursor_wanted.load(Ordering::SeqCst) && !is_paused;
+            if should_show != is_cursor_shown {
+                is_cursor_shown = should_show;
+                overlay.set_cursor_enabled(should_show);
+            }
+            let mood = if is_paused {
+                Mood::Idle
+            } else {
+                Mood::from_signals(MoodSignals {
+                    is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
+                        || shared.is_held.load(Ordering::SeqCst),
+                    is_looking: shared.is_looking.load(Ordering::SeqCst),
+                    is_acting: shared.is_executing.load(Ordering::SeqCst),
+                    is_speaking: playback.as_ref().is_some_and(osd_audio::Playback::is_active),
+                    is_thinking: shared.is_replying.load(Ordering::SeqCst)
+                        || shared.is_reply_expected.load(Ordering::SeqCst),
+                })
+            };
             if mood != shown {
                 shown = mood;
                 overlay.set_cursor_mood(mood);
@@ -600,6 +688,7 @@ fn spawn_screen_watch(
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
     config: RealtimeConfig,
+    spoken: Arc<Mutex<Spoken>>,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
     executor: SharedExecutor,
@@ -635,12 +724,15 @@ fn spawn_network(
             // ahead of the notice that it ended.
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
-            let result = runtime.block_on(osd_engine::realtime::run_session(
-                config.clone(),
-                &mut inputs,
-                &mut on_event,
-            ));
-            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
+            let mut config = config.clone();
+            {
+                let spoken = lock_spoken(&spoken);
+                config.settings.language = spoken.language;
+                config.settings.voice.clone_from(&spoken.voice);
+            }
+            let result =
+                runtime.block_on(osd_engine::realtime::run_session(config, &mut inputs, &mut on_event));
+            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit | SessionEnd::Renewed));
             let reason = match result {
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
@@ -648,6 +740,7 @@ fn spawn_network(
                     stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
+                Ok(SessionEnd::Renewed) => "the voice changed".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 // A service message can quote part of a refused key.
                 Err(error) => batch::without_key(&error.to_string()),
@@ -752,6 +845,8 @@ struct Conductor {
     /// True from an interruption until the interrupted reply has ended. Batches that begin
     /// in between belong to that reply and must not run.
     is_reply_interrupted: bool,
+    /// Where the cost of the API use is added up.
+    meter: Arc<osd_engine::cost::Meter>,
 }
 
 impl Conductor {
@@ -799,9 +894,23 @@ impl Conductor {
                     return Ending::Failed(reason);
                 }
                 Signal::StopKey => {
-                    session_log::record("stop", "asked for by the keyboard or the menu bar");
-                    tracing::info!("stopped by the person");
+                    if self.shared.is_paused.swap(false, Ordering::SeqCst) {
+                        session_log::record(
+                            "resume",
+                            "listening again, asked for by the keyboard or the menu bar",
+                        );
+                        tracing::info!("listening resumed by the person");
+                        // The model sees the screen as it is now, not as it was at the pause.
+                        self.send_work(Work::Picture);
+                        continue;
+                    }
+                    session_log::record("pause", "asked for by the keyboard or the menu bar");
+                    tracing::info!("stopped and paused by the person");
+                    self.shared.is_paused.store(true, Ordering::SeqCst);
                     self.interrupt();
+                    // Speech that was coming in when the pause began is not finished; drop it.
+                    self.shared.send(EngineInput::ClearAudio);
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
                     continue;
                 }
             };
@@ -844,6 +953,7 @@ impl Conductor {
                     }
                 }
                 EngineEvent::AssistantText(text) => spoken.push_str(&text),
+                EngineEvent::Usage(usage) => self.meter.add(&self.options.model, &usage),
                 EngineEvent::UserText { item_id, text } => {
                     session_log::record("you", text.trim());
                     let step = self.gate.on_transcript(&item_id, &text);
@@ -1051,9 +1161,23 @@ fn print_line(speaker: &str, text: &str) {
 }
 
 /// What `find` needs to ask a vision model where things are.
+/// The language and the voice the assistant speaks with.
+struct Spoken {
+    language: osd_engine::Language,
+    voice: String,
+}
+
+/// Locks the choice of language and voice. Each change is complete when made, so a panic
+/// elsewhere cannot leave it half done, and a poisoned lock is safe to use.
+fn lock_spoken(spoken: &Mutex<Spoken>) -> std::sync::MutexGuard<'_, Spoken> {
+    spoken.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
     model: String,
+    /// Where the cost of each lookup is added up.
+    meter: Arc<osd_engine::cost::Meter>,
     /// Kept for the whole session, so only the first lookup opens a connection.
     client: LocateClient,
     /// Set once the service has refused the model or the key, so it is not asked again.
@@ -1086,7 +1210,7 @@ impl Worker {
         for work in queue {
             match work {
                 // Asleep, the screen stays on this Mac like the microphone.
-                Work::Picture | Work::Watch if self.shared.is_asleep.load(Ordering::SeqCst) => {
+                Work::Picture | Work::Watch if self.shared.is_quiet() => {
                     self.shared.is_watch_queued.store(false, Ordering::SeqCst);
                 }
                 Work::Picture => {
@@ -1256,8 +1380,11 @@ impl Worker {
         let (sender, receiver) = mpsc::channel();
         let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
         let (model, wanted) = (locator.model.clone(), targets.to_vec());
+        let meter = Arc::clone(&locator.meter);
         std::thread::spawn(move || {
-            let result = client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted);
+            let on_usage = |usage: &osd_engine::cost::Usage| meter.add(&model, usage);
+            let result =
+                client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted, &on_usage);
             // The receiver is gone when the lookup was abandoned.
             let _ = sender.send(result);
         });
@@ -1364,7 +1491,7 @@ impl Worker {
 
     /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
     fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
-        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
+        if self.shared.is_quiet() || protected_frontmost_app().is_some() {
             return None;
         }
         match capturer.as_ref()?.capture_region(region, true) {
@@ -1407,8 +1534,8 @@ impl Worker {
     }
 
     fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
-        if self.shared.is_asleep.load(Ordering::SeqCst) {
-            tracing::info!("no picture taken while asleep");
+        if self.shared.is_quiet() {
+            tracing::info!("no picture taken while asleep or paused");
             return None;
         }
         if let Some(app) = protected_frontmost_app() {
@@ -1700,7 +1827,7 @@ impl Worker {
         let Some(region) = region else {
             return self.capture(capturer).map(|frame| frame.thumbnail).unwrap_or_default();
         };
-        if protected_frontmost_app().is_some() || self.shared.is_asleep.load(Ordering::SeqCst) {
+        if protected_frontmost_app().is_some() || self.shared.is_quiet() {
             return Vec::new();
         }
         if capturer.is_none() {

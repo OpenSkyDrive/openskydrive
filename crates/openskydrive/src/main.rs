@@ -15,6 +15,8 @@ mod key_store;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
+mod preferences;
+#[cfg(target_os = "macos")]
 mod runner;
 #[cfg(target_os = "macos")]
 mod session_log;
@@ -56,6 +58,10 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
         Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Ok(seconds),
         _ => Err("expected a number of seconds, zero or more".to_owned()),
     }
+}
+
+fn parse_language(text: &str) -> Result<osd_engine::Language, String> {
+    osd_engine::Language::from_code(text).ok_or_else(|| "expected `en` or `it`".to_owned())
 }
 
 #[derive(Debug, Subcommand)]
@@ -144,9 +150,15 @@ struct StartOptions {
     /// The realtime model to talk to.
     #[arg(long, default_value = "gpt-realtime-2.1")]
     model: String,
-    /// The voice the model speaks with.
-    #[arg(long, default_value = "marin")]
-    voice: String,
+    /// The voice the model speaks with at start, such as `marin` or `alloy`. Without it, the
+    /// one last chosen in the menu bar for the language is used, else `marin` in English and
+    /// `alloy` in Italian. It can be changed from the menu bar.
+    #[arg(long)]
+    voice: Option<String>,
+    /// The language to listen and speak in at start: `en` or `it`. Without it, the one last
+    /// chosen in the menu bar is used, else the system's. It can be changed from the menu bar.
+    #[arg(long, value_parser = parse_language)]
+    language: Option<osd_engine::Language>,
     /// Largest width in pixels of the pictures sent to the model.
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,

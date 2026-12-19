@@ -65,6 +65,8 @@ pub enum SessionEnd {
     ServerClosed,
     /// The configured session length was reached.
     TimeLimit,
+    /// The app asked for a new connection with [`EngineInput::Renew`].
+    Renewed,
 }
 
 /// Runs one session until `inputs` closes or the connection ends.
@@ -171,6 +173,7 @@ where
     tokio::pin!(time_limit, hard_limit, ready_deadline);
     let mut is_ready = false;
     let mut is_renewal_due = false;
+    let mut is_renewal_requested = false;
 
     let end = loop {
         let outgoing: Vec<Value> = tokio::select! {
@@ -183,6 +186,11 @@ where
                 return Err(EngineError::Connection("the service did not accept the session in time".to_owned()));
             }
             input = inputs.recv() => match input {
+                Some(EngineInput::Renew) => {
+                    is_renewal_due = true;
+                    is_renewal_requested = true;
+                    Vec::new()
+                }
                 Some(input) => session.outgoing(input),
                 None => break SessionEnd::InputsClosed,
             },
@@ -213,7 +221,7 @@ where
         }
         // Renewing in the middle of a reply or a batch would cut it off.
         if is_renewal_due && !session.is_busy() {
-            break SessionEnd::TimeLimit;
+            break if is_renewal_requested { SessionEnd::Renewed } else { SessionEnd::TimeLimit };
         }
     };
     // Closing is a courtesy; the session is over either way.
@@ -293,7 +301,11 @@ mod tests {
     }
 
     fn settings() -> SessionSettings {
-        SessionSettings { instructions: "test".to_owned(), voice: "marin".to_owned() }
+        SessionSettings {
+            instructions: "test".to_owned(),
+            voice: "marin".to_owned(),
+            language: crate::Language::English,
+        }
     }
 
     #[tokio::test]

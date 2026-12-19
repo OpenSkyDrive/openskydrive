@@ -73,6 +73,8 @@ impl Harness {
             microphone_level: AtomicU32::new(0),
             is_looking: AtomicBool::new(false),
             is_asleep: AtomicBool::new(false),
+            is_paused: AtomicBool::new(false),
+            is_cursor_wanted: AtomicBool::new(true),
             inputs,
             turn: AtomicU64::new(0),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -102,6 +104,7 @@ impl Harness {
             has_started: false,
             is_reply_active: false,
             is_reply_interrupted: false,
+            meter: Arc::default(),
         };
         std::thread::spawn(move || {
             let _ = ended.send(conductor.run(signal_queue));
@@ -192,6 +195,15 @@ pub(super) fn interruption() -> Vec<Step> {
     vec![Step::Input(EngineInput::Cancel), Step::LetGo, Step::Work(Work::Picture)]
 }
 
+/// What Escape twice or the menu does while listening: interrupt, and drop the speech that
+/// was coming in, since listening pauses.
+#[cfg(test)]
+fn pause_by_person() -> Vec<Step> {
+    let mut steps = interruption();
+    steps.push(Step::Input(EngineInput::ClearAudio));
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,7 +265,7 @@ mod tests {
                 Step::Work(line("c1", "press space", 0)),
                 Step::Send(Signal::StopKey),
             ],
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![
             Step::Check("a new turn", |shared| shared.turn() == 1),
@@ -274,6 +286,24 @@ mod tests {
     }
 
     #[test]
+    fn stopping_pauses_listening_and_stopping_again_resumes_it() {
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            vec![event(EngineEvent::Ready), Step::Work(Work::Picture), Step::Send(Signal::StopKey)],
+            pause_by_person(),
+        ));
+        harness.play(vec![
+            Step::Check("listening is paused", |shared| shared.is_paused.load(Ordering::SeqCst)),
+            Step::Check("nothing leaves this Mac", Shared::is_quiet),
+            Step::Send(Signal::StopKey),
+            // Listening again, the model gets the screen as it is now; nothing is cancelled.
+            Step::Work(Work::Picture),
+            Step::Check("listening again", |shared| !shared.is_paused.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
     fn audio_from_a_stopped_reply_is_not_played() {
         let mut harness = Harness::start(&[]);
         harness.play(then(
@@ -283,7 +313,7 @@ mod tests {
                 event(EngineEvent::ResponseStarted { is_cancelled: false }),
                 Step::Send(Signal::StopKey),
             ],
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![event(EngineEvent::Audio(vec![9000; 2400])), Step::Quiet]);
         assert!(!harness.playback.is_active(), "the stopped reply stays silent");
@@ -538,7 +568,7 @@ mod tests {
                     Step::Send(Signal::StopKey),
                 ],
             ),
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![
             reply_done("cancelled"),
@@ -562,7 +592,7 @@ mod tests {
                     Step::Send(Signal::StopKey),
                 ],
             ),
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![
             finished("c1"),
@@ -577,7 +607,7 @@ mod tests {
         let mut harness = Harness::start(&[]);
         harness.play(then(
             vec![event(EngineEvent::Ready), Step::Work(Work::Picture), Step::Send(Signal::StopKey)],
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![
             event(EngineEvent::SpeechStarted),

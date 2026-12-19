@@ -4,8 +4,10 @@
 //! [`session::Session`] holds the protocol logic with no I/O, so it is tested directly.
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
+pub mod cost;
 pub mod instructions;
 pub mod key_check;
+pub mod language;
 pub mod line_stream;
 pub mod locate;
 pub mod protocol;
@@ -19,6 +21,8 @@ pub mod wake_gate;
 
 /// Samples per second of all audio exchanged with the engine: mono, signed 16-bit.
 pub const SAMPLE_RATE: u32 = 24_000;
+
+pub use language::Language;
 
 /// Something the app sends to the engine.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +63,11 @@ pub enum EngineInput {
     /// Forget microphone audio sent but not yet taken into the conversation, because the
     /// assistant went to sleep in the middle of it.
     ClearAudio,
+    /// Listen and speak in this language from now on, also in later sessions.
+    Language(language::Language),
+    /// End this connection at the next quiet moment, so that the next one starts with
+    /// settings that cannot change during a session, such as the voice.
+    Renew,
 }
 
 /// Something the engine tells the app.
@@ -119,6 +128,8 @@ pub enum EngineEvent {
         /// True when another reply has already been requested, so the model is not idle.
         is_followup_requested: bool,
     },
+    /// The service reported the tokens one request used.
+    Usage(cost::Usage),
     /// The service reported a problem. The session continues.
     Error(String),
 }

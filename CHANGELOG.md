@@ -10,6 +10,12 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Language and voice in the menu bar:** Language switches between English and Italian
+  at once, for both what is heard and what is said; Voice picks one of the ten realtime
+  voices for the current language (`marin` in English and `alloy` in Italian at first).
+  Both are remembered, and `--language` and `--voice` set them at start.
+- **Cost so far:** the menu shows what the API use has cost since the app started,
+  estimated from the tokens each answer reports and OpenAI's list prices.
 - **Named grids:** `grid board X1,Y1 X2,Y2 8x8 [flipped]` names a chess board or tile
   game once; its cells are then positions (`drag board:e2 board:e4`) and
   `wait until changed board` watches it, so a game needs no lookup per move.
@@ -19,6 +25,11 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
+- **Escape twice pauses:** it stops what the assistant is doing as before, and also stops
+  listening and looking until it is pressed twice again; the cursor hides meanwhile. The
+  menu's Stop line became Pause Listening / Resume Listening.
+- **Words in Italian count as speech:** while the assistant is busy, a transcript with
+  accented letters is no longer taken for noise.
 - **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
   flight pulls back before it takes off, stretches along its path, flies a touch past
   the target and settles on it, leaving a glowing trail. A click presses the wing flat
