@@ -35,6 +35,10 @@ const ENDPOINT: &str = "wss://api.openai.com/v1/live/sessions";
 /// The Responses model that does the work on the screen, unless another is chosen.
 pub const DEFAULT_BACKEND_MODEL: &str = "gpt-6.3-astra";
 
+/// The backend models offered in the menu, with their names there: the default first.
+pub const BACKEND_MODELS: [(&str, &str); 2] =
+    [("gpt-6.3-astra", "GPT-6.3 Astra"), ("gpt-6-luna", "GPT-6 Luna")];
+
 /// How long the person must be quiet before what they said counts as one finished sentence.
 const SENTENCE_GAP: Duration = Duration::from_millis(900);
 /// How long after its last sound the model counts as having stopped speaking.
@@ -690,6 +694,11 @@ mod tests {
 
     fn backend(event: &Value) -> String {
         json!({ "type": "response.event", "delegation_id": "del_1", "event": event }).to_string()
+    }
+
+    #[test]
+    fn the_default_backend_comes_first_in_the_menu() {
+        assert_eq!(BACKEND_MODELS[0].0, DEFAULT_BACKEND_MODEL);
     }
 
     #[test]

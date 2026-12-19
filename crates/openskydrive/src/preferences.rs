@@ -6,6 +6,7 @@ use osd_engine::Language;
 use std::path::{Path, PathBuf};
 
 const LANGUAGE_FILE: &str = "language";
+const BACKEND_MODEL_FILE: &str = "backend-model";
 
 /// The file that holds the voice chosen for `language`.
 fn voice_file(language: Language) -> String {
@@ -66,6 +67,25 @@ pub fn save_voice(language: Language, voice: &str) -> std::io::Result<()> {
     let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
     std::fs::create_dir_all(&directory)?;
     std::fs::write(directory.join(voice_file(language)), voice)
+}
+
+/// The GPT-Live backend model: the one last chosen in the menu, else the default.
+pub fn backend_model() -> String {
+    directory()
+        .and_then(|directory| std::fs::read_to_string(directory.join(BACKEND_MODEL_FILE)).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|model| osd_engine::gpt_live::BACKEND_MODELS.iter().any(|(id, _)| id == model))
+        .unwrap_or_else(|| osd_engine::gpt_live::DEFAULT_BACKEND_MODEL.to_owned())
+}
+
+/// Remembers the GPT-Live backend `model` for the next start.
+///
+/// # Errors
+/// Returns an error when the folder or the file cannot be written.
+pub fn save_backend_model(model: &str) -> std::io::Result<()> {
+    let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(directory.join(BACKEND_MODEL_FILE), model)
 }
 
 #[cfg(test)]

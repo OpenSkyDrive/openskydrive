@@ -227,12 +227,15 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     }
     let language = options.language.unwrap_or_else(crate::preferences::language);
     let voice = options.voice.clone().unwrap_or_else(|| crate::preferences::voice(language));
+    let is_live = osd_engine::gpt_live::is_live_model(&options.model);
+    let backend_model = options.backend_model.clone().unwrap_or_else(crate::preferences::backend_model);
     session_log::record(
         "start",
         &format!(
-            "version {} model {} language {} voice {voice} picture {width}x{height} audio {} wake word {}",
+            "version {} model {}{} language {} voice {voice} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
             options.model,
+            if is_live { format!(" backend {backend_model}") } else { String::new() },
             language.name(),
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
@@ -308,7 +311,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     });
     // The language and voice chosen last, read again before each renewed session so a choice
     // made in the menu outlives the connection it was made in.
-    let spoken = Arc::new(Mutex::new(Spoken { language, voice: voice.clone() }));
+    let spoken =
+        Arc::new(Mutex::new(Spoken { language, voice: voice.clone(), backend_model: backend_model.clone() }));
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
@@ -317,7 +321,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             voice,
             language,
         },
-        backend_model: options.backend_model.clone(),
+        backend_model,
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
     };
@@ -443,18 +447,42 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 let spoken = Arc::clone(&spoken);
                 move || lock_spoken(&spoken).voice.clone()
             }),
-            on_voice: Box::new(move |voice| {
-                let mut spoken = lock_spoken(&spoken);
-                if spoken.voice == voice {
-                    return;
+            on_voice: Box::new({
+                let (spoken, shared) = (Arc::clone(&spoken), Arc::clone(&menu_shared));
+                move |voice| {
+                    let mut spoken = lock_spoken(&spoken);
+                    if spoken.voice == voice {
+                        return;
+                    }
+                    session_log::record("voice", voice);
+                    if let Err(error) = crate::preferences::save_voice(spoken.language, voice) {
+                        tracing::warn!(%error, "could not remember the voice");
+                    }
+                    voice.clone_into(&mut spoken.voice);
+                    // The voice cannot change during a session, so a new one starts.
+                    shared.send(EngineInput::Renew);
                 }
-                session_log::record("voice", voice);
-                if let Err(error) = crate::preferences::save_voice(spoken.language, voice) {
-                    tracing::warn!(%error, "could not remember the voice");
+            }),
+            backend_models: if is_live { osd_engine::gpt_live::BACKEND_MODELS.to_vec() } else { Vec::new() },
+            current_backend: Box::new({
+                let spoken = Arc::clone(&spoken);
+                move || lock_spoken(&spoken).backend_model.clone()
+            }),
+            on_backend: Box::new({
+                let (spoken, shared) = (Arc::clone(&spoken), Arc::clone(&menu_shared));
+                move |model| {
+                    let mut spoken = lock_spoken(&spoken);
+                    if spoken.backend_model == model {
+                        return;
+                    }
+                    session_log::record("backend", model);
+                    if let Err(error) = crate::preferences::save_backend_model(model) {
+                        tracing::warn!(%error, "could not remember the backend model");
+                    }
+                    model.clone_into(&mut spoken.backend_model);
+                    // A new session, at the next quiet moment, starts with the new backend.
+                    shared.send(EngineInput::Renew);
                 }
-                voice.clone_into(&mut spoken.voice);
-                // The voice cannot change during a session, so a new one starts.
-                menu_shared.send(EngineInput::Renew);
             }),
             cost: Box::new(move || meter.summary()),
             on_stop: Box::new(move || {
@@ -743,6 +771,7 @@ fn spawn_network(
                 let spoken = lock_spoken(&spoken);
                 config.settings.language = spoken.language;
                 config.settings.voice.clone_from(&spoken.voice);
+                config.backend_model.clone_from(&spoken.backend_model);
             }
             let result = if osd_engine::gpt_live::is_live_model(&config.model) {
                 runtime.block_on(osd_engine::gpt_live::run_session(config, &mut inputs, &mut on_event))
@@ -758,7 +787,7 @@ fn spawn_network(
                     stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
-                Ok(SessionEnd::Renewed) => "the voice changed".to_owned(),
+                Ok(SessionEnd::Renewed) => "the voice or the backend model changed".to_owned(),
                 Ok(SessionEnd::Paused) => "listening was paused".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 // A service message can quote part of a refused key.
@@ -1220,11 +1249,12 @@ fn print_line(speaker: &str, text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
 }
 
-/// What `find` needs to ask a vision model where things are.
-/// The language and the voice the assistant speaks with.
+/// The language and the voice the assistant speaks with, and with GPT-Live the backend model
+/// that works on the screen.
 struct Spoken {
     language: osd_engine::Language,
     voice: String,
+    backend_model: String,
 }
 
 /// Locks the choice of language and voice. Each change is complete when made, so a panic
@@ -1233,6 +1263,7 @@ fn lock_spoken(spoken: &Mutex<Spoken>) -> std::sync::MutexGuard<'_, Spoken> {
     spoken.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What `find` needs to ask a vision model where things are.
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
     model: String,

@@ -241,7 +241,8 @@ split in two:
 
 - **GPT-Live** holds the spoken conversation. It listens while it speaks and decides when to
   answer by itself. It never sees the screen.
-- **A backend model** (`--backend-model`, `gpt-6.3-astra` by default) gets every request about
+- **A backend model** (`gpt-6.3-astra` by default; Backend Model in the menu bar switches to
+  `gpt-6-luna` and back, starting a new session at the next quiet moment) gets every request about
   the computer from it. It uses the same command language through the same `act` tool, and
   each result comes back to it with a picture of the screen. Its outcome goes back to
   GPT-Live, which says it.

@@ -1,6 +1,6 @@
 //! The menu-bar item: shows that a session is running and what its API use has cost so far,
 //! and offers Stop, Quit, a switch for the assistant's cursor, and the choice of the language
-//! it speaks and of its voice. When a newer version is known, a line in the menu says so.
+//! it speaks, of its voice and, with GPT-Live, of the backend model. When a newer version is known, a line in the menu says so.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -24,6 +24,9 @@ const FIRST_LANGUAGE_TAG: isize = 100;
 /// The tag of the first voice in the Voice submenu; the others follow in the order of
 /// [`VOICES`].
 const FIRST_VOICE_TAG: isize = 200;
+/// The tag of the first backend model in the Backend Model submenu; the others follow in the
+/// order of [`Actions::backend_models`].
+const FIRST_BACKEND_TAG: isize = 300;
 /// Marks the menu line that shows the cost so far.
 const COST_ITEM_TAG: isize = 2;
 /// Marks the first menu line, which says whether the assistant is listening.
@@ -64,6 +67,13 @@ pub struct Actions {
     pub current_voice: Box<dyn Fn() -> String>,
     /// Switches the current language to another voice.
     pub on_voice: Box<dyn Fn(&str)>,
+    /// The backend models to offer, as model and menu name; empty without GPT-Live, which
+    /// leaves the submenu out.
+    pub backend_models: Vec<(&'static str, &'static str)>,
+    /// The backend model in use or about to be.
+    pub current_backend: Box<dyn Fn() -> String>,
+    /// Switches to another backend model.
+    pub on_backend: Box<dyn Fn(&str)>,
     /// The cost of the API use so far, for the menu, such as `$0.042`.
     pub cost: Box<dyn Fn() -> String>,
     /// Whether listening is paused.
@@ -134,6 +144,21 @@ define_class!(
             (self.ivars().on_voice)(voice);
         }
 
+        #[unsafe(method(chooseBackend:))]
+        fn choose_backend(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let actions = self.ivars();
+            let Some(&(model, _)) = backend_index(item.tag()).and_then(|index| actions.backend_models.get(index))
+            else {
+                return;
+            };
+            // SAFETY: as for the language: the Backend Model submenu outlives its items' actions.
+            if let Some(menu) = unsafe { item.menu() } {
+                tick_backend(&menu, &actions.backend_models, model);
+            }
+            (actions.on_backend)(model);
+        }
+
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: Option<&AnyObject>) {
             (self.ivars().on_quit)();
@@ -168,6 +193,9 @@ define_class!(
             if menu.itemWithTag(voice_tag(0)).is_some() {
                 // The language may have changed, and with it the voice.
                 tick_voice(menu, &(actions.current_voice)());
+            }
+            if menu.itemWithTag(FIRST_BACKEND_TAG).is_some() {
+                tick_backend(menu, &actions.backend_models, &(actions.current_backend)());
             }
             let Some(version) = actions.newer_version.get() else { return };
             if let Some(item) = menu.itemWithTag(UPDATE_ITEM_TAG) {
@@ -253,6 +281,21 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let voice = menu_item(mtm, ns_string!("Voice"), None, &target);
     voice.setSubmenu(Some(&voices));
     menu.addItem(&voice);
+    if !target.ivars().backend_models.is_empty() {
+        let backends = NSMenu::new(mtm);
+        backends.setAutoenablesItems(false);
+        for (index, (_, name)) in target.ivars().backend_models.iter().enumerate() {
+            let choice = menu_item(mtm, &NSString::from_str(name), Some(sel!(chooseBackend:)), &target);
+            choice.setTag(FIRST_BACKEND_TAG + isize::try_from(index).unwrap_or(0));
+            backends.addItem(&choice);
+        }
+        tick_backend(&backends, &target.ivars().backend_models, &(target.ivars().current_backend)());
+        // The submenu does not retain its delegate either; `StatusItem` keeps the target alive.
+        backends.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+        let backend = menu_item(mtm, ns_string!("Backend Model"), None, &target);
+        backend.setSubmenu(Some(&backends));
+        menu.addItem(&backend);
+    }
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);
@@ -275,6 +318,20 @@ fn language_tag(index: usize) -> isize {
 fn language_for_tag(tag: isize) -> Option<Language> {
     let index = usize::try_from(tag.checked_sub(FIRST_LANGUAGE_TAG)?).ok()?;
     Language::ALL.get(index).copied()
+}
+
+/// The position in the backend list of the menu item with `tag`.
+fn backend_index(tag: isize) -> Option<usize> {
+    usize::try_from(tag.checked_sub(FIRST_BACKEND_TAG)?).ok()
+}
+
+/// Ticks `current` in the Backend Model submenu and clears the others.
+fn tick_backend(menu: &NSMenu, models: &[(&str, &str)], current: &str) {
+    for (index, (model, _)) in models.iter().enumerate() {
+        if let Some(item) = menu.itemWithTag(FIRST_BACKEND_TAG + isize::try_from(index).unwrap_or(0)) {
+            item.setState(tick(*model == current));
+        }
+    }
 }
 
 /// The tag of the voice at `index` in [`VOICES`].
@@ -350,6 +407,13 @@ mod tests {
     fn the_pause_line_says_what_it_will_do() {
         assert_eq!(super::pause_titles(false), ("OpenSkyDrive is listening", "Pause Listening (Esc Esc)"));
         assert_eq!(super::pause_titles(true), ("OpenSkyDrive is paused", "Resume Listening (Esc Esc)"));
+    }
+
+    #[test]
+    fn backend_tags_follow_the_list_and_no_others() {
+        assert_eq!(super::backend_index(super::FIRST_BACKEND_TAG), Some(0));
+        assert_eq!(super::backend_index(super::FIRST_BACKEND_TAG + 1), Some(1));
+        assert_eq!(super::backend_index(voice_tag(0)), None);
     }
 
     #[test]

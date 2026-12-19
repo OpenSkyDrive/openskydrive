@@ -35,6 +35,9 @@ the version and date.
   times as much per token ($8 in, $40 out per million); the menu's cost now also counts
   cache writes, which Astra bills at $10 per million. Finding things by description
   (`--locator-model`) stays on GPT-6 Luna, which is cheap and exact enough for it.
+- **Backend Model in the menu bar** (with GPT-Live): GPT-6.3 Astra or GPT-6 Luna. The
+  choice is remembered, and a new session starts with it at the next quiet moment, the
+  recent conversation carried over. `--backend-model` still sets it at start.
 - **Escape twice pauses:** it stops what the assistant is doing as before, and also stops
   listening and looking until it is pressed twice again; the cursor hides meanwhile. The
   menu's Stop line became Pause Listening / Resume Listening.
