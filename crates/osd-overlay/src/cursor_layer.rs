@@ -126,9 +126,21 @@ impl CursorLayer {
         // A dark rim round the outside, under the facets' white edge: white then dark keeps
         // the wing readable on light and dark pages alike.
         wing.addSublayer(&rim(&cursor::wing_outline(), bounds));
-        // Corners: the tip, then the long end and the notch, or the notch and the short end.
-        wing.addSublayer(&facet(&long, [TIP_RADIUS, END_RADIUS, NOTCH_RADIUS], bounds, LONG_FACET));
-        wing.addSublayer(&facet(&short, [TIP_RADIUS, NOTCH_RADIUS, END_RADIUS], bounds, SHORT_FACET));
+        // The facets are drawn sharp and cut out by the rounded outline, so the whole wing
+        // has one round tip. Rounded each on its own, the facets, much narrower than the
+        // outline at the tip, could only round a little and stuck out past the rim's curve,
+        // which made the tip look cut off.
+        let body = CALayer::new();
+        body.setFrame(bounds);
+        body.addSublayer(&facet(&long, [0.0; 3], bounds, LONG_FACET));
+        body.addSublayer(&facet(&short, [0.0; 3], bounds, SHORT_FACET));
+        let silhouette = CAShapeLayer::new();
+        silhouette.setFrame(bounds);
+        silhouette.setPath(Some(&rounded_path(&cursor::wing_outline(), &OUTLINE_RADII)));
+        silhouette.setFillColor(Some(&color(BLACK, 1.0)));
+        // SAFETY: the mask is a fresh layer owned by nothing else, used by this layer only.
+        unsafe { body.setMask(Some(&silhouette)) };
+        wing.addSublayer(&body);
         // A soft dark edge keeps the wing readable on white pages and bright pictures.
         wing.setShadowColor(Some(&color(BLACK, 1.0)));
         wing.setShadowOpacity(0.4);
@@ -542,6 +554,8 @@ fn without_actions(change: impl FnOnce()) {
 const TIP_RADIUS: CGFloat = 5.0;
 const END_RADIUS: CGFloat = 6.5;
 const NOTCH_RADIUS: CGFloat = 3.0;
+/// The radii round the outline: the tip, the long end, the notch and the short end.
+const OUTLINE_RADII: [CGFloat; 4] = [TIP_RADIUS, END_RADIUS, NOTCH_RADIUS, END_RADIUS];
 
 /// A closed path through `corners` (in the unit box) with each corner rounded by its radius.
 /// The arcs stay inside the corners, so the shape keeps its size and its tip its direction.
@@ -621,7 +635,7 @@ fn facet(
 
 /// A dark line round the wing's outer edge, half of it hidden under the facets.
 fn rim(corners: &[cursor::WingPoint; 4], bounds: CGRect) -> Retained<CAShapeLayer> {
-    let path = rounded_path(corners, &[TIP_RADIUS, END_RADIUS, NOTCH_RADIUS, END_RADIUS]);
+    let path = rounded_path(corners, &OUTLINE_RADII);
     let layer = CAShapeLayer::new();
     layer.setFrame(bounds);
     layer.setPath(Some(&path));
