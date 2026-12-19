@@ -128,6 +128,8 @@ struct Shared {
     /// True while listening is paused with Escape twice or the menu: nothing from the
     /// microphone or the screen is sent, and the cursor is hidden, until it is resumed.
     is_paused: AtomicBool,
+    /// Counts the times GPT-Live heard the person say words, so a `watch` can stop for them.
+    words_heard: AtomicU64,
     /// Whether the person wants the assistant's cursor, from `--no-cursor` and the menu. It
     /// is hidden anyway while listening is paused.
     is_cursor_wanted: AtomicBool,
@@ -276,6 +278,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_looking: AtomicBool::new(false),
         is_asleep: AtomicBool::new(false),
         is_paused: AtomicBool::new(false),
+        words_heard: AtomicU64::new(0),
         is_cursor_wanted: AtomicBool::new(!options.no_cursor),
         inputs,
         turn: AtomicU64::new(0),
@@ -345,6 +348,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         picture_width: options.picture_width,
         grids: std::cell::RefCell::default(),
         locator,
+        is_live,
     };
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -979,9 +983,13 @@ impl Conductor {
                     continue;
                 }
             };
+            if matches!(event, EngineEvent::PersonSpoke) {
+                self.shared.words_heard.fetch_add(1, Ordering::SeqCst);
+            }
             if matches!(
                 event,
-                EngineEvent::UserText { .. }
+                EngineEvent::PersonSpoke
+                    | EngineEvent::UserText { .. }
                     | EngineEvent::AssistantText(_)
                     | EngineEvent::CommandLine { .. }
                     | EngineEvent::SpeechStarted
@@ -1027,6 +1035,8 @@ impl Conductor {
                     }
                 }
                 EngineEvent::AssistantText(text) => spoken.push_str(&text),
+                // Counted above, for a `watch` to stop.
+                EngineEvent::PersonSpoke => {}
                 EngineEvent::Usage { model, usage } => {
                     self.meter.add(model.as_deref().unwrap_or(&self.options.model), &usage);
                 }
@@ -1290,6 +1300,8 @@ struct Worker {
     picture_width: u32,
     /// The grids the model has named this session, so `board:e4` needs no lookup.
     grids: std::cell::RefCell<osd_command::grid::Grids>,
+    /// The session runs on GPT-Live, whose voice model can say a backend's `say` lines.
+    is_live: bool,
 }
 
 impl Worker {
@@ -1422,8 +1434,75 @@ impl Worker {
                 frame.jpeg
             }),
             zoom,
+            frames: log.take_watch_frames(),
             should_reply: !is_stale,
         });
+    }
+
+    /// Takes a picture every [`osd_command::WATCH_INTERVAL_MILLISECONDS`] for `length`, for
+    /// the result. Stops early when the person speaks or interrupts, keeping what it has.
+    fn watch(
+        &self,
+        length: Duration,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<(), String> {
+        /// Words heard this soon after the start are the end of the request that asked to watch.
+        const SETTLING: Duration = Duration::from_millis(1500);
+        let interval = Duration::from_millis(osd_command::WATCH_INTERVAL_MILLISECONDS);
+        let started = Instant::now();
+        let mut words_before = self.shared.words_heard.load(Ordering::SeqCst);
+        let stopped = |words_before: u64| -> Option<&'static str> {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) || self.shared.is_quiet() {
+                return Some("the user interrupted");
+            }
+            (self.shared.words_heard.load(Ordering::SeqCst) != words_before)
+                .then_some("the user started speaking; listen to them before watching again")
+        };
+        let (mut frames, mut seconds, mut reason) = (Vec::new(), Vec::new(), None);
+        'watching: loop {
+            if started.elapsed() < SETTLING {
+                words_before = self.shared.words_heard.load(Ordering::SeqCst);
+            }
+            if let Some(why) = stopped(words_before) {
+                reason = Some(why);
+                break;
+            }
+            let at = started.elapsed();
+            let Some(frame) = self.capture(capturer) else {
+                reason = Some("no picture could be taken");
+                break;
+            };
+            frames.push(frame.jpeg);
+            seconds.push(at.as_secs_f64());
+            let next = at + interval;
+            // The last picture is the one of the screen now, taken with the result.
+            if next >= length {
+                break;
+            }
+            while started.elapsed() < next {
+                if started.elapsed() < SETTLING {
+                    words_before = self.shared.words_heard.load(Ordering::SeqCst);
+                }
+                if let Some(why) = stopped(words_before) {
+                    reason = Some(why);
+                    break 'watching;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let watched = started.elapsed().as_secs_f64();
+        session_log::record(
+            "watch",
+            &format!(
+                "{} pictures in {watched:.1} s{}",
+                frames.len(),
+                reason.map_or(String::new(), |why| format!("; stopped: {why}"))
+            ),
+        );
+        log.set_watch(frames, &seconds, watched, reason);
+        Ok(())
     }
 
     /// Waits while the assistant is paused because of a sound. The pause ends when the sound
@@ -1741,6 +1820,20 @@ impl Worker {
         if let Command::Zoom(point) = command {
             log.request_zoom(*point);
             return Ok(());
+        }
+        if let Command::Say(text) = command {
+            if !self.is_live {
+                return Err("`say` only works with GPT-Live; speak instead".to_owned());
+            }
+            session_log::record("say", text);
+            self.shared.send(EngineInput::Commentary(text.clone()));
+            return Ok(());
+        }
+        if let Command::Watch { milliseconds } = command {
+            if log.has_watched() {
+                return Err("watch once per call; call the tool again to watch more".to_owned());
+            }
+            return self.watch(Duration::from_millis(*milliseconds), turn, log, capturer);
         }
         if let Command::Open(name) = command {
             // Allowed even when a protected app is in front: it is the way out of one.

@@ -10,6 +10,11 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Watching with spoken updates:** `watch SECONDS` (1 to 20) takes a picture every 2
+  seconds and returns them all with the result, oldest first, for a video or anything that
+  moves; it stops early when the person speaks, pauses or interrupts. With GPT-Live the
+  backend watches in steps of 6 seconds and starts each step with `say TEXT`, which the
+  voice model says aloud at once, so the person hears what happens while it watches.
 - **GPT-Live engine, now the default:** `gpt-live-1.2` holds the conversation and hands work
   on the screen to a Responses model (`--backend-model`, `gpt-6.3-astra`), which drives the
   same `act` tool and gets a picture with each result (`osd-engine/src/gpt_live.rs`). The

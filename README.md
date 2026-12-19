@@ -252,6 +252,10 @@ GPT-Live is billed by the minute for as long as a session is open, silence inclu
 closes the session, and listening pauses by itself after `--idle-minutes` (5 by default)
 without conversation. Escape twice listens again, with the recent conversation carried over.
 
+Ask it to watch something that moves, such as a video ("guarda il video e dimmi cosa
+succede"): the backend takes a picture every 2 seconds with `watch`, and every 6 seconds
+the voice says what changed (`say`). Speaking, or Escape twice, stops it.
+
 Set `OSD_LIVE_TRACE=1` to print what goes to and comes from the service, without the audio;
 `cargo run -p osd-engine --example live_probe -- screen.jpg` tries the protocol without a
 microphone.
@@ -276,6 +280,8 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 | `zoom X,Y` | Get an enlarged picture of the area around a point |
 | `click [right\|middle] [double\|triple] on DESCRIPTION`, `move on DESCRIPTION`, `drag on FIRST; SECOND` | Aim at something described in words; a vision model finds it and the command runs there, in the same call |
 | `find DESCRIPTION` | Ask a vision model for the position of something, as numbers |
+| `watch SECONDS` | Watch the screen for 1 to 20 seconds: a picture every 2 seconds comes back with the result |
+| `say TEXT` | With GPT-Live: the voice says a short update aloud while the work goes on |
 | `inspect` | Get the frontmost app's interface as text |
 | `rect`, `circle`, `line`, `polyline`, `arc`, `label` | Draw; options `[COLOR] [fill C] [width N] [id NAME]` |
 | `clear [ID]` | Remove drawings |
