@@ -21,7 +21,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
@@ -181,8 +181,15 @@ pub struct LiveSession {
     is_ready: bool,
     /// Backend responses that started and have not ended.
     backend_responses: HashSet<String>,
-    /// `act` calls handed to the app whose results have not come back.
-    pending_calls: HashSet<String>,
+    /// `act` calls handed to the app whose results have not come back, with the backend
+    /// response each belongs to.
+    pending_calls: HashMap<String, String>,
+    /// The backend response that started last; calls arrive inside it.
+    current_response: String,
+    /// Backend responses the service confirmed as completed. Only their calls take results.
+    completed_responses: HashSet<String>,
+    /// Results that wait for their response to complete: the response, then the message.
+    held_results: Vec<(String, Value)>,
     /// What the person said since the last finished sentence.
     heard: String,
     last_heard: Option<Instant>,
@@ -204,7 +211,10 @@ impl LiveSession {
             backend_model: backend_model.to_owned(),
             is_ready: false,
             backend_responses: HashSet::new(),
-            pending_calls: HashSet::new(),
+            pending_calls: HashMap::new(),
+            current_response: String::new(),
+            completed_responses: HashSet::new(),
+            held_results: Vec::new(),
             heard: String::new(),
             last_heard: None,
             sentences: 0,
@@ -218,7 +228,10 @@ impl LiveSession {
     /// True while the backend is working or waits for a result, or the model is speaking. A
     /// session should not be ended while this holds.
     pub fn is_busy(&self, now: Instant) -> bool {
-        !self.backend_responses.is_empty() || !self.pending_calls.is_empty() || self.is_speaking(now)
+        !self.backend_responses.is_empty()
+            || !self.pending_calls.is_empty()
+            || !self.held_results.is_empty()
+            || self.is_speaking(now)
     }
 
     fn is_speaking(&self, now: Instant) -> bool {
@@ -235,11 +248,19 @@ impl LiveSession {
             EngineInput::CallResult { call_id, report, picture, zoom, should_reply: _ } => {
                 // A result is owed for every call, also when the person interrupted: the
                 // backend cannot go on without it, and the report says what happened.
-                if !self.pending_calls.remove(&call_id) {
+                let Some(response) = self.pending_calls.remove(&call_id) else {
+                    return Vec::new();
+                };
+                let output = call_output(&call_id, &report, picture.as_deref(), zoom.as_deref());
+                // A result goes out only once its response is known to have completed: the
+                // service keeps no response that failed, and a result for one of its calls
+                // would be refused and stay in the way of every later request.
+                if !self.completed_responses.contains(&response) {
+                    self.held_results.push((response, output));
                     return Vec::new();
                 }
-                let mut messages = vec![call_output(&call_id, &report, picture.as_deref(), zoom.as_deref())];
-                if self.pending_calls.is_empty() {
+                let mut messages = vec![output];
+                if self.pending_calls.is_empty() && self.held_results.is_empty() {
                     messages.push(json!({ "type": "response.create" }));
                 }
                 messages
@@ -370,13 +391,42 @@ impl LiveSession {
         match kind {
             "response.created" => {
                 self.backend_responses.insert(response_id());
+                self.current_response = response_id();
                 self.is_reply_reported = true;
                 // Also when a reply is already shown: a new step of the backend is the reply
                 // the app waits for after a result.
                 events.push(EngineEvent::ResponseStarted { is_cancelled: false });
             }
             "response.completed" | "response.failed" | "response.incomplete" | "response.cancelled" => {
-                self.backend_responses.remove(&response_id());
+                let id = response_id();
+                self.backend_responses.remove(&id);
+                if kind == "response.completed" {
+                    self.completed_responses.insert(id.clone());
+                    let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_results)
+                        .into_iter()
+                        .partition(|(response, _)| *response == id);
+                    self.held_results = waiting;
+                    let has_sent = !ready.is_empty();
+                    outgoing.extend(ready.into_iter().map(|(_, output)| output));
+                    if has_sent && self.pending_calls.is_empty() && self.held_results.is_empty() {
+                        outgoing.push(json!({ "type": "response.create" }));
+                    }
+                } else {
+                    // A response that did not complete is not kept by the service, so its calls
+                    // no longer exist. The app stops carrying them out, and results already
+                    // waiting are dropped.
+                    self.held_results.retain(|(response, _)| *response != id);
+                    let lost: Vec<String> = self
+                        .pending_calls
+                        .iter()
+                        .filter(|(_, response)| **response == id)
+                        .map(|(call, _)| call.clone())
+                        .collect();
+                    for call_id in lost {
+                        self.pending_calls.remove(&call_id);
+                        events.push(EngineEvent::CallAborted { call_id });
+                    }
+                }
                 if let Some(usage) = event.get("response").and_then(cost::from_response) {
                     events.push(EngineEvent::Usage { model: Some(self.backend_model.clone()), usage });
                 }
@@ -410,7 +460,7 @@ impl LiveSession {
                 let commands = serde_json::from_str::<Value>(arguments).ok().and_then(|arguments| {
                     arguments.get("commands").and_then(Value::as_str).map(str::to_owned)
                 });
-                self.pending_calls.insert(call_id.clone());
+                self.pending_calls.insert(call_id.clone(), self.current_response.clone());
                 for line in commands.as_deref().unwrap_or_default().lines() {
                     let line = line.trim_end();
                     if !line.trim().is_empty() {
@@ -719,6 +769,59 @@ mod tests {
                 })
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_failed_backend_response_drops_its_calls() {
+        let (mut session, now) = started();
+        session.incoming(&backend(&json!({"type":"response.created","response":{"id":"resp_1"}})), now);
+        let call = json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"act","arguments":"{\"commands\":\"press space\"}"}});
+        session.incoming(&backend(&call), now);
+        let failed = json!({"type":"response.failed","response":{"id":"resp_1","error":{"message":"You have no credits remaining."}}});
+        let (_, events) = session.incoming(&backend(&failed), now);
+        assert_eq!(
+            events,
+            vec![
+                EngineEvent::CallAborted { call_id: "call_1".to_owned() },
+                EngineEvent::Error("backend: You have no credits remaining.".to_owned()),
+            ]
+        );
+        // The result that the app may still send goes nowhere.
+        assert!(
+            session
+                .outgoing(EngineInput::CallResult {
+                    call_id: "call_1".to_owned(),
+                    report: "1 commands ran.".to_owned(),
+                    picture: None,
+                    zoom: None,
+                    should_reply: true,
+                })
+                .is_empty()
+        );
+        assert!(!session.is_busy(now));
+    }
+
+    #[test]
+    fn a_result_waits_for_its_response_to_complete() {
+        let (mut session, now) = started();
+        session.incoming(&backend(&json!({"type":"response.created","response":{"id":"resp_1"}})), now);
+        let call = json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"act","arguments":"{\"commands\":\"\"}"}});
+        session.incoming(&backend(&call), now);
+        let result = EngineInput::CallResult {
+            call_id: "call_1".to_owned(),
+            report: "0 commands ran.".to_owned(),
+            picture: None,
+            zoom: None,
+            should_reply: true,
+        };
+        assert!(session.outgoing(result).is_empty(), "held until the response completes");
+        assert!(session.is_busy(now));
+        let done = json!({"type":"response.completed","response":{"id":"resp_1"}});
+        let (outgoing, _) = session.incoming(&backend(&done), now);
+        assert_eq!(outgoing.len(), 2);
+        assert_eq!(outgoing[0]["item"]["call_id"], "call_1");
+        assert_eq!(outgoing[1]["type"], "response.create");
+        assert!(!session.is_busy(now));
     }
 
     #[test]
