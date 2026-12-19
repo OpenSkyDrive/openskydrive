@@ -40,6 +40,13 @@ pub enum WindowAction {
 
 pub use parse::{MAX_KEY_PRESSES, MAX_TARGETS, MAX_WAIT_TEXT_CHARS, ParseError, parse_batch, parse_line};
 
+/// The longest `watch`: ten pictures, one every [`WATCH_INTERVAL_MILLISECONDS`].
+pub const MAX_WATCH_MILLISECONDS: u64 = 20_000;
+/// The longest text of one `say` line.
+pub const MAX_SAY_CHARS: usize = 300;
+/// The time between two pictures of a `watch`.
+pub const WATCH_INTERVAL_MILLISECONDS: u64 = 2_000;
+
 /// What a `wait` line waits for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WaitCondition {
@@ -219,6 +226,14 @@ pub enum Command {
     },
     /// Ask for an enlarged picture of the area around a point.
     Zoom(Point),
+    /// Say a short update aloud through the voice model, without stopping the work.
+    Say(String),
+    /// Watch the screen for a while: a picture every [`WATCH_INTERVAL_MILLISECONDS`], all
+    /// returned with the result, for something that moves, such as a video.
+    Watch {
+        /// How long to watch, at most [`MAX_WATCH_MILLISECONDS`].
+        milliseconds: u64,
+    },
     /// Ask for a text snapshot of the accessibility tree.
     Inspect,
     /// Name a grid of cells on the screen, so its cells can be used as positions.

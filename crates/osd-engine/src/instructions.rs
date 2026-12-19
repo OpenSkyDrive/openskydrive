@@ -84,6 +84,7 @@ Other
   - `wait for "TEXT"` waits until the front window shows the text; text typed into a field does not count.
   - If a change or a text does not come in time the line fails and the rest of the call is skipped, so the lines after it can count on it.
 - `zoom X,Y` gives you an enlarged, sharper picture of the area around a point, with the result. {zoom_use} The result explains how to turn a position in the enlarged picture back into full-picture coordinates.{find}
+- `watch SECONDS` watches the screen for 1 to 20 seconds and returns a picture every 2 seconds with the result, oldest first, before the picture of the screen now: `watch 6`. Use it when the user asks you to watch, follow or describe something that moves, such as a video. One `watch` per call, as its last line. Watching stops early when the user speaks or stops you.
 - `inspect` returns the frontmost app's interface as text, with each element's position. Use it to read small text or find a control exactly.
 - `grid NAME X1,Y1 X2,Y2 COLSxROWS [flipped]` names a board of equal cells, such as a chess board or a tile game, by its outer corners, for example `grid board 100,50 900,850 8x8`. Measure the corners once (`zoom` helps), then use its cells as positions in `move`, `click` and `drag` (`drag board:e2 board:e4`) and watch it with `wait until changed board`. Cells are named like chess squares: `a1` is the bottom-left cell, letters go right and numbers go up; add `flipped` when the board is seen from the other side (`a1` top-right, as when playing black). The result gives the centres of a1 and the last cell: check them against the picture once. Set it again if the board moves.
 
@@ -142,6 +143,8 @@ mod tests {
         for text in [with, without] {
             assert!(text.contains("never click, drag or type at a position you guessed"));
             assert!(!text.contains('{'), "a placeholder was left unfilled");
+            assert!(text.contains("`watch 6`"));
+            assert!(matches!(parse_line("watch 6"), Ok(osd_command::Command::Watch { milliseconds: 6000 })));
         }
     }
 

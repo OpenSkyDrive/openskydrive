@@ -42,6 +42,8 @@ pub enum EngineInput {
         picture: Option<Vec<u8>>,
         /// An enlarged picture of one area, when the batch asked for one.
         zoom: Option<Vec<u8>>,
+        /// Pictures taken by a `watch`, oldest first; the report says when.
+        frames: Vec<Vec<u8>>,
         /// Whether the model should reply now. False when the person interrupted and is
         /// already speaking, so their words decide what happens next.
         should_reply: bool,
@@ -49,6 +51,8 @@ pub enum EngineInput {
     /// With GPT-Live: hand the work on the screen to this backend from now on, as `MODEL` or
     /// `MODEL:EFFORT`, without a new session. Later sessions take it from the app.
     Backend(String),
+    /// A short update for the voice model to say aloud while the work goes on (`say`).
+    Commentary(String),
     /// Typed text from the person, used instead of speech.
     Text(String),
     /// Background for the model, such as what was said before a reconnect. No reply is
@@ -135,6 +139,9 @@ pub enum EngineEvent {
         /// True when another reply has already been requested, so the model is not idle.
         is_followup_requested: bool,
     },
+    /// The person said words, as the service heard them. Only GPT-Live reports this; it is
+    /// how a `watch` learns that the person spoke, since that service detects turns itself.
+    PersonSpoke,
     /// The service reported what one request, or a stretch of a session, used.
     Usage {
         /// The model that did the work, when it is not the session's own model.

@@ -74,6 +74,7 @@ impl Harness {
             is_looking: AtomicBool::new(false),
             is_asleep: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            words_heard: std::sync::atomic::AtomicU64::new(0),
             is_cursor_wanted: AtomicBool::new(true),
             inputs,
             turn: AtomicU64::new(0),

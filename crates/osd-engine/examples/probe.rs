@@ -56,6 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     report,
                     picture: None,
                     zoom: None,
+                    frames: Vec::new(),
                     should_reply: true,
                 })?;
             }

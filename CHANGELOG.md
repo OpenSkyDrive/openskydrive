@@ -18,6 +18,11 @@ the version and date.
   `MODEL:EFFORT`. Pausing closes a GPT-Live session, billed by the minute, and
   `--idle-minutes` (5) pauses after a quiet spell. The menu's cost counts GPT-Live minutes
   and backend tokens. The realtime engine stays the default. (#106)
+- **Watching with spoken updates:** `watch SECONDS` (1 to 20) takes a picture every 2
+  seconds and returns them all with the result, oldest first, for a video or anything that
+  moves; it stops early when the person speaks, pauses or interrupts. With GPT-Live the
+  backend watches in steps of 6 seconds and starts each step with `say TEXT`, which the
+  voice model says aloud at once, so the person hears what happens while it watches. (#107)
 - **Language and voice in the menu bar:** Language switches between English and Italian
   at once, for both what is heard and what is said; Voice picks one of the ten realtime
   voices for the current language (`marin` in English and `alloy` in Italian at first).

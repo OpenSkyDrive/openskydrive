@@ -81,7 +81,8 @@ pub fn voice_instructions(language: Language) -> String {
 
 # How to behave
 - Be brief: one short sentence, about a dozen words at most, unless the user asks for more. No greeting, no filler, no repeating the request back, no offers of further help.
-- You cannot see the screen or use the computer yourself. Delegate at once, without asking first, every request that involves the computer: doing something in an app or on the web, typing, clicking, opening, finding, reading or describing what is on the screen, pointing at something. Never guess what is on the screen.
+- You cannot see the screen or use the computer yourself. Delegate at once, without asking first, every request that involves the computer: doing something in an app or on the web, typing, clicking, opening, finding, reading or describing what is on the screen, watching or following something on it such as a video, pointing at something. Never guess what is on the screen.
+- While the backend watches something for the user, it sends short updates for you to say: say each one briefly as it comes. If the user speaks, the watching stops; listen to them.
 - While the backend works, say nothing, or at most two or three words. When its result arrives, tell the user the outcome in a few words. Never invent a result the backend did not report.
 - If what you hear is only noise, an unclear sound, or talk that is not meant for you, say nothing.
 - If a request is ambiguous or risky (deleting, sending, buying, changing settings), ask before delegating it.
@@ -103,7 +104,9 @@ pub fn backend_instructions(settings: &SessionSettings) -> String {
 # Working behind a voice model
 - A separate voice model talks with the user and hands you their requests about the computer. Your final text goes to it to be said aloud, so make it one short plain sentence with the outcome, without markdown, coordinates or command names.
 - You see the screen only in the pictures that come with the results of `{TOOL_NAME}`. If you have no recent picture, first call `{TOOL_NAME}` with empty `commands`: it only returns a picture.
-- Do the work yourself with `{TOOL_NAME}`, step by step, until the request is done or you must ask the user something; then say so in your final text.",
+- Do the work yourself with `{TOOL_NAME}`, step by step, until the request is done or you must ask the user something; then say so in your final text.
+- `say TEXT` is a line of `{TOOL_NAME}` that has the voice model say a short update aloud at once, while you go on working: `say Ora entra in scena un'auto rossa.` Use it only while watching.
+- When the user asks you to watch, follow or describe something that moves, such as a video, give updates while you watch. Watch in steps: the first call is `watch 6`; every later call starts with `say` and one short sentence about what changed in the pictures you just got (nothing about earlier steps), then `watch 6`. Go on for as long as the user asked, or about a minute if they did not say, then give a short summary as your final text. If watching stopped early because the user spoke, stop and give your final text at once.",
         settings.full_instructions()
     )
 }
@@ -192,9 +195,20 @@ fn image(jpeg: &[u8]) -> Value {
     json!({ "type": "input_image", "image_url": format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)), "detail": "high" })
 }
 
-/// The result of one `act` call for the backend: the report, then the pictures.
-pub fn call_output(call_id: &str, report: &str, picture: Option<&[u8]>, zoom: Option<&[u8]>) -> Value {
+/// The result of one `act` call for the backend: the report, the pictures of a watch, then
+/// the screen now and an enlarged area.
+pub fn call_output(
+    call_id: &str,
+    report: &str,
+    frames: &[Vec<u8>],
+    picture: Option<&[u8]>,
+    zoom: Option<&[u8]>,
+) -> Value {
     let mut output = vec![json!({ "type": "input_text", "text": report })];
+    for (index, jpeg) in frames.iter().enumerate() {
+        output.push(json!({ "type": "input_text", "text": format!("Watch picture {} of {}:", index + 1, frames.len()) }));
+        output.push(image(jpeg));
+    }
     if let Some(jpeg) = picture {
         output.push(json!({ "type": "input_text", "text": "The screen after the commands:" }));
         output.push(image(jpeg));
@@ -281,13 +295,13 @@ impl LiveSession {
                 let bytes: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
                 vec![json!({ "type": "session.input_audio.append", "audio": STANDARD.encode(bytes) })]
             }
-            EngineInput::CallResult { call_id, report, picture, zoom, should_reply: _ } => {
+            EngineInput::CallResult { call_id, report, picture, zoom, frames, should_reply: _ } => {
                 // A result is owed for every call, also when the person interrupted: the
                 // backend cannot go on without it, and the report says what happened.
                 let Some(response) = self.pending_calls.remove(&call_id) else {
                     return Vec::new();
                 };
-                let output = call_output(&call_id, &report, picture.as_deref(), zoom.as_deref());
+                let output = call_output(&call_id, &report, &frames, picture.as_deref(), zoom.as_deref());
                 // A result goes out only once its response is known to have completed: the
                 // service keeps no response that failed, and a result for one of its calls
                 // would be refused and stay in the way of every later request.
@@ -305,6 +319,12 @@ impl LiveSession {
                 "The user typed this instead of saying it: {text}\nTreat it as said aloud and act on it now."
             ))],
             EngineInput::Context(text) => vec![thinking(&text)],
+            // Said aloud by the voice model, which may put it in its own words.
+            EngineInput::Commentary(text) => {
+                vec![
+                    json!({ "type": "session.commentary.append", "delegation_id": null, "content": clip(&text) }),
+                ]
+            }
             // The app also cancels when a session is renewed; a new session has nothing to stop.
             EngineInput::Cancel if !self.is_busy(Instant::now()) => Vec::new(),
             EngineInput::Cancel => vec![instruction(
@@ -404,6 +424,9 @@ impl LiveSession {
                 if let Some(delta) = event.get("delta").and_then(Value::as_str) {
                     self.heard.push_str(delta);
                     self.last_heard = Some(now);
+                    if !delta.trim().is_empty() {
+                        events.push(EngineEvent::PersonSpoke);
+                    }
                 }
             }
             "session.usage.updated" | "session.closed" => {
@@ -503,7 +526,7 @@ impl LiveSession {
                 if item.get("name").and_then(Value::as_str) != Some(TOOL_NAME) {
                     // Only `act` exists; anything else gets an answer so the backend can go on.
                     let report = format!("there is no such tool; use `{TOOL_NAME}`");
-                    outgoing.push(call_output(&call_id, &report, None, None));
+                    outgoing.push(call_output(&call_id, &report, &[], None, None));
                     if self.pending_calls.is_empty() {
                         outgoing.push(json!({ "type": "response.create" }));
                     }
@@ -802,6 +825,8 @@ mod tests {
         assert!(backend.contains("Speak Italian"));
         let voice = start["session"]["instructions"].as_str().expect("instructions");
         assert!(voice.contains("Delegate at once"));
+        assert!(voice.contains("watching or following something"));
+        assert!(backend.contains("`say TEXT`") && backend.contains("then `watch 6`"));
         assert!(voice.contains("Speak Italian"));
         assert!(!voice.contains("command language"), "{voice}");
     }
@@ -837,6 +862,7 @@ mod tests {
             report: "2 commands ran.".to_owned(),
             picture: Some(vec![0xff, 0xd8]),
             zoom: None,
+            frames: Vec::new(),
             should_reply: true,
         });
         assert_eq!(messages.len(), 2);
@@ -853,6 +879,7 @@ mod tests {
                     report: String::new(),
                     picture: None,
                     zoom: None,
+                    frames: Vec::new(),
                     should_reply: true,
                 })
                 .is_empty()
@@ -882,6 +909,7 @@ mod tests {
                     report: "1 commands ran.".to_owned(),
                     picture: None,
                     zoom: None,
+                    frames: Vec::new(),
                     should_reply: true,
                 })
                 .is_empty()
@@ -900,6 +928,7 @@ mod tests {
             report: "0 commands ran.".to_owned(),
             picture: None,
             zoom: None,
+            frames: Vec::new(),
             should_reply: true,
         };
         assert!(session.outgoing(result).is_empty(), "held until the response completes");
@@ -982,6 +1011,35 @@ mod tests {
             session.tick(now + SENTENCE_GAP),
             vec![EngineEvent::UserText { item_id: "live-1".to_owned(), text: "Apri Safari.".to_owned() }]
         );
+    }
+
+    #[test]
+    fn watch_pictures_go_before_the_screen_now_and_say_is_spoken() {
+        let output = call_output("c", "report", &[vec![1], vec![2]], Some(&[3]), None);
+        let items = output["item"]["output"].as_array().expect("output");
+        assert_eq!(items[1]["text"], "Watch picture 1 of 2:");
+        assert_eq!(items[2]["image_url"], "data:image/jpeg;base64,AQ==");
+        assert_eq!(items[4]["image_url"], "data:image/jpeg;base64,Ag==");
+        assert_eq!(items[6]["image_url"], "data:image/jpeg;base64,Aw==");
+        let (mut session, _) = started();
+        let said = session.outgoing(EngineInput::Commentary("Ora corre.".to_owned()));
+        assert_eq!(said[0]["type"], "session.commentary.append");
+        assert_eq!(said[0]["content"], "Ora corre.");
+    }
+
+    #[test]
+    fn words_of_the_person_are_reported_at_once() {
+        let (mut session, now) = started();
+        let (_, events) = session.incoming(
+            r#"{"type":"session.input_transcript.delta","delta":" ","start_ms":0,"end_ms":1}"#,
+            now,
+        );
+        assert!(events.is_empty());
+        let (_, events) = session.incoming(
+            r#"{"type":"session.input_transcript.delta","delta":"basta","start_ms":1,"end_ms":2}"#,
+            now,
+        );
+        assert_eq!(events, vec![EngineEvent::PersonSpoke]);
     }
 
     #[test]

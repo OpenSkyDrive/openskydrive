@@ -96,6 +96,18 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
             .map(Command::Zoom)
             .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
+        "watch" => parse_watch(rest),
+        "say" => {
+            let text = rest.trim();
+            if text.is_empty() || text.chars().count() > crate::MAX_SAY_CHARS {
+                Err(usage(
+                    "say",
+                    "say TEXT, at most 300 characters, for example say Ora entra in scena un'auto",
+                ))
+            } else {
+                Ok(Command::Say(text.to_owned()))
+            }
+        }
         "grid" => parse_grid(rest),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
@@ -449,6 +461,20 @@ fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
         Ok(milliseconds) if milliseconds <= MAX_SLEEP_MILLISECONDS => Ok(Command::Sleep { milliseconds }),
         _ => Err(usage("sleep", USAGE)),
     }
+}
+
+/// `watch SECONDS`: whole or decimal seconds, from 1 to 20.
+fn parse_watch(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "watch SECONDS, from 1 to 20, for example watch 10";
+    let seconds = rest.trim().parse::<f64>().map_err(|_| usage("watch", USAGE))?;
+    let milliseconds = seconds * 1000.0;
+    if !milliseconds.is_finite()
+        || milliseconds < 1000.0
+        || milliseconds > crate::MAX_WATCH_MILLISECONDS as f64
+    {
+        return Err(usage("watch", USAGE));
+    }
+    Ok(Command::Watch { milliseconds: milliseconds.round() as u64 })
 }
 
 fn parse_grid(rest: &str) -> Result<Command, ParseError> {
@@ -1716,6 +1742,27 @@ mod tests {
     #[test]
     fn open_is_case_insensitive_in_the_verb_only() {
         assert_eq!(parse("OpEn SaFaRi"), Command::Open("SaFaRi".to_owned()));
+    }
+
+    #[test]
+    fn watch_takes_seconds_from_one_to_twenty() {
+        assert_eq!(parse("watch 10"), Command::Watch { milliseconds: 10_000 });
+        assert_eq!(parse("WATCH 2.5"), Command::Watch { milliseconds: 2_500 });
+        assert_eq!(parse("watch 20"), Command::Watch { milliseconds: 20_000 });
+        for bad in ["watch", "watch 0.5", "watch 21", "watch -3", "watch ten", "watch NaN", "watch 5 6"] {
+            assert!(is_usage_error(bad, "watch"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn say_keeps_its_text() {
+        assert_eq!(
+            parse("say Ora corre verso la porta."),
+            Command::Say("Ora corre verso la porta.".to_owned())
+        );
+        assert!(is_usage_error("say", "say"));
+        assert!(is_usage_error("say   ", "say"));
+        assert!(is_usage_error(&format!("say {}", "a".repeat(301)), "say"));
     }
 
     #[test]

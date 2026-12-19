@@ -371,6 +371,9 @@ pub struct CallLog {
     has_found: bool,
     /// The thumbnail of the picture the model had when the call began.
     before: Vec<u8>,
+    /// Pictures taken by a `watch`, oldest first, and what the report says about them.
+    watch_frames: Vec<Vec<u8>>,
+    watch_note: Option<String>,
 }
 
 impl CallLog {
@@ -455,6 +458,38 @@ impl CallLog {
         self.zoom_note = Some(note);
     }
 
+    /// True once this batch has watched the screen; a batch watches once.
+    pub fn has_watched(&self) -> bool {
+        self.watch_note.is_some()
+    }
+
+    /// Keeps the pictures of a `watch`, taken `seconds` after it began, and says why it
+    /// stopped early, if it did.
+    pub fn set_watch(
+        &mut self,
+        frames: Vec<Vec<u8>>,
+        seconds: &[f64],
+        length: f64,
+        stopped_early: Option<&str>,
+    ) {
+        let times: Vec<String> = seconds.iter().map(|second| format!("{second:.1} s")).collect();
+        let mut note = format!(
+            "Watched the screen for {length:.1} s: {} pictures, taken at {}, come before the picture of the screen now, oldest first.",
+            frames.len(),
+            times.join(", ")
+        );
+        if let Some(reason) = stopped_early {
+            note.push_str(&format!(" Watching stopped early: {reason}."));
+        }
+        self.watch_note = Some(note);
+        self.watch_frames = frames;
+    }
+
+    /// Hands over the pictures of a `watch`, for the result.
+    pub fn take_watch_frames(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.watch_frames)
+    }
+
     /// The point an enlarged picture was asked for, if any.
     pub fn zoom(&self) -> Option<Point> {
         self.zoom
@@ -523,6 +558,10 @@ impl CallLog {
             " No new picture is available, so earlier pictures may be out of date; do not act on their coordinates."
         });
         if let Some(note) = &self.zoom_note {
+            report.push(' ');
+            report.push_str(note);
+        }
+        if let Some(note) = &self.watch_note {
             report.push(' ');
             report.push_str(note);
         }
@@ -1090,6 +1129,22 @@ mod tests {
         assert!(report.starts_with("0 commands ran, then this failed: boom."));
         assert!(report.contains("all held keys and buttons were released"));
         assert!(report.contains("Pointer at 0,0."));
+    }
+
+    #[test]
+    fn a_watch_is_reported_with_its_times_and_hands_over_its_pictures() {
+        let mut log = CallLog::default();
+        assert!(!log.has_watched());
+        log.set_watch(vec![vec![1], vec![2]], &[0.0, 2.0], 3.1, Some("the user started speaking"));
+        assert!(log.has_watched());
+        let report = log.report(None, true, Some("Safari"));
+        assert!(
+            report.contains("Watched the screen for 3.1 s: 2 pictures, taken at 0.0 s, 2.0 s"),
+            "{report}"
+        );
+        assert!(report.contains("Watching stopped early: the user started speaking."), "{report}");
+        assert_eq!(log.take_watch_frames(), vec![vec![1], vec![2]]);
+        assert!(log.take_watch_frames().is_empty());
     }
 
     #[test]

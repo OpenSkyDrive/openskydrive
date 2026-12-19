@@ -83,15 +83,16 @@ impl Session {
         match input {
             EngineInput::Audio(samples) => vec![protocol::audio_append(&samples)],
             EngineInput::Picture(jpeg) => self.picture(&jpeg),
-            EngineInput::CallResult { call_id, report, picture, zoom, should_reply } => {
+            EngineInput::CallResult { call_id, report, picture, zoom, frames, should_reply } => {
                 // A result for a call this connection never made belongs to an earlier
                 // session; the service would reject it.
                 if !self.awaiting_results.remove(&call_id) {
                     return Vec::new();
                 }
                 let mut messages = vec![protocol::call_output(&call_id, &report)];
-                // The full picture first, so the enlarged one is the last thing the model sees.
-                for jpeg in [picture, zoom].into_iter().flatten() {
+                // Pictures of a watch first, oldest first, then the screen now, so the enlarged
+                // one is the last thing the model sees.
+                for jpeg in frames.into_iter().chain([picture, zoom].into_iter().flatten()) {
                     messages.extend(self.picture(&jpeg));
                 }
                 if should_reply {
@@ -135,7 +136,11 @@ impl Session {
                 }
             }
             // The connection itself handles this; there is nothing to send.
-            EngineInput::Renew | EngineInput::Suspend | EngineInput::Backend(_) => Vec::new(),
+            // The realtime model speaks for itself; `say` is refused before it gets here.
+            EngineInput::Renew
+            | EngineInput::Suspend
+            | EngineInput::Backend(_)
+            | EngineInput::Commentary(_) => Vec::new(),
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;
@@ -439,6 +444,7 @@ mod tests {
             report: "ok".to_owned(),
             picture: Some(vec![1]),
             zoom: None,
+            frames: Vec::new(),
             should_reply: true,
         };
         let messages = session.outgoing(result);
@@ -460,6 +466,7 @@ mod tests {
             report: "ok".to_owned(),
             picture: None,
             zoom: None,
+            frames: Vec::new(),
             should_reply: true,
         };
         assert_eq!(types(&session.outgoing(result)), vec!["conversation.item.create", "response.create"]);
@@ -468,6 +475,7 @@ mod tests {
             report: "interrupted".to_owned(),
             picture: None,
             zoom: None,
+            frames: Vec::new(),
             should_reply: false,
         };
         assert_eq!(types(&session.outgoing(quiet)), vec!["conversation.item.create"]);
@@ -598,6 +606,7 @@ mod tests {
             report: "ok".to_owned(),
             picture: None,
             zoom: None,
+            frames: Vec::new(),
             should_reply: true,
         };
         assert_eq!(types(&session.outgoing(result("c1"))), vec!["conversation.item.create"]);
@@ -734,6 +743,7 @@ mod reply_tests {
             report: "ok".to_owned(),
             picture: Some(vec![1]),
             zoom: None,
+            frames: Vec::new(),
             should_reply: true,
         };
         assert!(session.outgoing(result).is_empty());
@@ -757,6 +767,7 @@ mod reply_tests {
             report: "ok".to_owned(),
             picture: None,
             zoom: None,
+            frames: Vec::new(),
             should_reply: false,
         };
         assert_eq!(session.outgoing(result).len(), 1);
@@ -808,6 +819,7 @@ mod reply_tests {
             report: "ok".to_owned(),
             picture: Some(vec![1]),
             zoom: Some(vec![2]),
+            frames: Vec::new(),
             should_reply: false,
         };
         let messages = session.outgoing(result);
@@ -874,6 +886,7 @@ mod reply_tests {
             report: "ok".to_owned(),
             picture,
             zoom,
+            frames: Vec::new(),
             should_reply,
         }
     }
