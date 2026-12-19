@@ -1,7 +1,8 @@
 //! What the API use costs: the tokens each answer reports, priced by model.
 //!
 //! The prices are OpenAI's list prices in US dollars, copied from the model pages of the API
-//! documentation in December 2026. They are an estimate: discounts, taxes and price changes
+//! documentation in December 2026 (GPT-Live-1.2 and GPT-6.3 Astra from their model pages of
+//! 19 December). They are an estimate: discounts, taxes and price changes
 //! are not known here.
 
 use serde_json::Value;
@@ -38,12 +39,21 @@ pub enum Usage {
         /// Text tokens written.
         text_out: u64,
     },
+    /// A stretch of a GPT-Live session, billed by the second whether anyone speaks or not.
+    Live {
+        /// Seconds of active inference.
+        active_seconds: u64,
+        /// Seconds on standby, at the lower rate.
+        paused_seconds: u64,
+    },
     /// One answer of a text model through the Responses API, pictures included in `input`.
     Text {
         /// Tokens read.
         input: u64,
         /// Of `input`, the tokens read from the cache.
         cached_input: u64,
+        /// Of `input`, the tokens written to the cache, billed above the ordinary rate.
+        cache_write: u64,
         /// Tokens written, reasoning included.
         output: u64,
     },
@@ -69,6 +79,8 @@ struct RealtimePrices {
 struct TextPrices {
     input: f64,
     cached_input: f64,
+    /// Writing to the cache, for the default 30-minute lifetime: 1.25 times `input`.
+    cache_write: f64,
     output: f64,
 }
 
@@ -85,8 +97,21 @@ fn realtime_prices(model: &str) -> Option<RealtimePrices> {
     })
 }
 
+/// US dollars per minute of a GPT-Live session: active, then on standby. Video is not used.
+fn live_prices(model: &str) -> Option<(f64, f64)> {
+    is_model(model, "gpt-live-1.2").then_some((0.05, 0.02))
+}
+
 fn text_prices(model: &str) -> Option<TextPrices> {
-    is_model(model, "gpt-6-luna").then_some(TextPrices { input: 0.1, cached_input: 0.01, output: 0.5 })
+    if is_model(model, "gpt-6.3-astra") {
+        return Some(TextPrices { input: 8.0, cached_input: 0.4, cache_write: 10.0, output: 40.0 });
+    }
+    is_model(model, "gpt-6-luna").then_some(TextPrices {
+        input: 0.1,
+        cached_input: 0.01,
+        cache_write: 0.125,
+        output: 0.5,
+    })
 }
 
 /// True when `model` is `family` or one of its dated snapshots, such as `family-2026-11-02`.
@@ -128,11 +153,17 @@ pub fn price(model: &str, usage: &Usage) -> Option<f64> {
         Usage::Transcription { audio_in, text_in, text_out } => {
             Some(per_million(audio_in, 3.0) + per_million(text_in, 1.25) + per_million(text_out, 5.0))
         }
-        Usage::Text { input, cached_input, output } => {
+        Usage::Live { active_seconds, paused_seconds } => {
+            let (active, paused) = live_prices(model)?;
+            Some(active_seconds as f64 * active / 60.0 + paused_seconds as f64 * paused / 60.0)
+        }
+        Usage::Text { input, cached_input, cache_write, output } => {
             let prices = text_prices(model)?;
+            let ordinary = input.saturating_sub(cached_input).saturating_sub(cache_write);
             Some(
-                per_million(input.saturating_sub(cached_input), prices.input)
+                per_million(ordinary, prices.input)
                     + per_million(cached_input, prices.cached_input)
+                    + per_million(cache_write, prices.cache_write)
                     + per_million(output, prices.output),
             )
         }
@@ -179,6 +210,7 @@ pub fn from_response(body: &Value) -> Option<Usage> {
     Some(Usage::Text {
         input: count(usage, "/input_tokens"),
         cached_input: count(usage, "/input_tokens_details/cached_tokens"),
+        cache_write: count(usage, "/input_tokens_details/cache_write_tokens"),
         output: count(usage, "/output_tokens"),
     })
 }
@@ -276,6 +308,25 @@ mod tests {
     }
 
     #[test]
+    fn astra_prices_cache_writes_apart() {
+        // 12,000 read: 4,000 from the cache, 7,000 written to it, 1,000 ordinary.
+        let body = json!({ "usage": { "input_tokens": 12_000, "output_tokens": 1_000,
+            "input_tokens_details": { "cached_tokens": 4_000, "cache_write_tokens": 7_000 } } });
+        let cost = price("gpt-6.3-astra", &from_response(&body).expect("usage")).expect("priced");
+        let expected = (1_000.0 * 8.0 + 4_000.0 * 0.4 + 7_000.0 * 10.0 + 1_000.0 * 40.0) / 1_000_000.0;
+        assert!((cost - expected).abs() < 1e-12, "{cost}");
+        assert_eq!(price("gpt-6.3-astra-healthcare", &from_response(&body).expect("usage")), None);
+    }
+
+    #[test]
+    fn a_live_session_is_priced_by_the_minute() {
+        let usage = Usage::Live { active_seconds: 120, paused_seconds: 60 };
+        let cost = price("gpt-live-1.2", &usage).expect("priced");
+        assert!((cost - (0.10 + 0.02)).abs() < 1e-9, "{cost}");
+        assert_eq!(price("gpt-live-1.1", &usage), None);
+    }
+
+    #[test]
     fn snapshots_share_prices_but_other_models_do_not() {
         assert!(is_model("gpt-realtime-2.1", "gpt-realtime-2.1"));
         assert!(is_model("gpt-realtime-2.1-2026-11-02", "gpt-realtime-2.1"));
@@ -293,14 +344,15 @@ mod tests {
     fn the_meter_adds_up_and_marks_unpriced_use() {
         let meter = Meter::default();
         assert_eq!(meter.summary(), "$0.000");
-        let text = Usage::Text { input: 1_000_000, cached_input: 0, output: 0 };
+        let text = Usage::Text { input: 1_000_000, cached_input: 0, cache_write: 0, output: 0 };
         meter.add("gpt-6-luna", &text);
         meter.add("gpt-6-luna", &text);
         assert_eq!(meter.summary(), "$0.200");
         meter.add("some-other-model", &text);
         assert!(meter.is_partial());
         assert_eq!(meter.summary(), "$0.200+ (some use unpriced)");
-        meter.add("gpt-6-luna", &Usage::Text { input: 0, cached_input: 0, output: 3_000_000 });
+        meter
+            .add("gpt-6-luna", &Usage::Text { input: 0, cached_input: 0, cache_write: 0, output: 3_000_000 });
         assert_eq!(meter.dollars(), 1.7);
         assert!(meter.summary().starts_with("$1.70"));
     }

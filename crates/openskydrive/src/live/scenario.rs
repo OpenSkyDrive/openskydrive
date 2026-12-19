@@ -105,6 +105,7 @@ impl Harness {
             is_reply_active: false,
             is_reply_interrupted: false,
             meter: Arc::default(),
+            last_activity: std::time::Instant::now(),
         };
         std::thread::spawn(move || {
             let _ = ended.send(conductor.run(signal_queue));
@@ -201,6 +202,7 @@ pub(super) fn interruption() -> Vec<Step> {
 fn pause_by_person() -> Vec<Step> {
     let mut steps = interruption();
     steps.push(Step::Input(EngineInput::ClearAudio));
+    steps.push(Step::Input(EngineInput::Suspend));
     steps
 }
 

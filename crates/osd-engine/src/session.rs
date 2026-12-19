@@ -135,7 +135,7 @@ impl Session {
                 }
             }
             // The connection itself handles this; there is nothing to send.
-            EngineInput::Renew => Vec::new(),
+            EngineInput::Renew | EngineInput::Suspend | EngineInput::Backend(_) => Vec::new(),
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;
@@ -155,7 +155,7 @@ impl Session {
             && let Ok(event) = serde_json::from_str::<Value>(text)
             && let Some(usage) = crate::cost::from_realtime_event(&event)
         {
-            events.push(EngineEvent::Usage(usage));
+            events.push(EngineEvent::Usage { model: None, usage });
         }
         (outgoing, events)
     }

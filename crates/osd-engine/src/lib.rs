@@ -5,6 +5,7 @@
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
 pub mod cost;
+pub mod gpt_live;
 pub mod instructions;
 pub mod key_check;
 pub mod language;
@@ -45,6 +46,9 @@ pub enum EngineInput {
         /// already speaking, so their words decide what happens next.
         should_reply: bool,
     },
+    /// With GPT-Live: hand the work on the screen to this backend from now on, as `MODEL` or
+    /// `MODEL:EFFORT`, without a new session. Later sessions take it from the app.
+    Backend(String),
     /// Typed text from the person, used instead of speech.
     Text(String),
     /// Background for the model, such as what was said before a reconnect. No reply is
@@ -68,6 +72,9 @@ pub enum EngineInput {
     /// End this connection at the next quiet moment, so that the next one starts with
     /// settings that cannot change during a session, such as the voice.
     Renew,
+    /// The person paused listening. A session billed by the minute ends now; one billed by
+    /// the token stays open, since silence costs it nothing.
+    Suspend,
 }
 
 /// Something the engine tells the app.
@@ -128,8 +135,13 @@ pub enum EngineEvent {
         /// True when another reply has already been requested, so the model is not idle.
         is_followup_requested: bool,
     },
-    /// The service reported the tokens one request used.
-    Usage(cost::Usage),
+    /// The service reported what one request, or a stretch of a session, used.
+    Usage {
+        /// The model that did the work, when it is not the session's own model.
+        model: Option<String>,
+        /// What was used.
+        usage: cost::Usage,
+    },
     /// The service reported a problem. The session continues.
     Error(String),
 }

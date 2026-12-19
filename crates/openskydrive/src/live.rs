@@ -95,6 +95,8 @@ enum Signal {
     WordsOverdue(String),
     /// The assistant went to sleep (`--wake-word`): stop talking and acting.
     Asleep,
+    /// Time to check whether the conversation has been quiet for too long.
+    IdleCheck,
     /// Something the session cannot go on without failed: stop everything, let go of
     /// every key and button, and end with this reason.
     Failed(String),
@@ -225,12 +227,19 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     }
     let language = options.language.unwrap_or_else(crate::preferences::language);
     let voice = options.voice.clone().unwrap_or_else(|| crate::preferences::voice(language));
+    let is_live = osd_engine::gpt_live::is_live_model(&options.model);
+    let backend_model =
+        options.backend_model.as_deref().map_or_else(crate::preferences::backend_model, |choice| {
+            let (model, effort) = osd_engine::gpt_live::split_backend(choice);
+            format!("{model}:{effort}")
+        });
     session_log::record(
         "start",
         &format!(
-            "version {} model {} language {} voice {voice} picture {width}x{height} audio {} wake word {}",
+            "version {} model {}{} language {} voice {voice} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
             options.model,
+            if is_live { format!(" backend {backend_model}") } else { String::new() },
             language.name(),
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
@@ -306,7 +315,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     });
     // The language and voice chosen last, read again before each renewed session so a choice
     // made in the menu outlives the connection it was made in.
-    let spoken = Arc::new(Mutex::new(Spoken { language, voice: voice.clone() }));
+    let spoken =
+        Arc::new(Mutex::new(Spoken { language, voice: voice.clone(), backend_model: backend_model.clone() }));
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
@@ -315,17 +325,18 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             voice,
             language,
         },
+        backend_model,
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
     };
     spawn_network(
         config,
+        Arc::clone(&shared),
         Arc::clone(&spoken),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
         !options.exit_when_idle,
         Arc::clone(&executor),
-        Arc::clone(&shared.cancel),
         signals.clone(),
     );
 
@@ -374,11 +385,19 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_reply_active: false,
         is_reply_interrupted: false,
         meter: Arc::clone(&meter),
+        last_activity: Instant::now(),
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     std::thread::spawn(move || conductor.run(signal_queue).end_process());
+    let idle_signals = signals.clone();
+    std::thread::spawn(move || {
+        // The conductor only stops when the process exits.
+        while idle_signals.send(Signal::IdleCheck).is_ok() {
+            std::thread::sleep(IDLE_CHECK_INTERVAL);
+        }
+    });
 
     let newer_version = Arc::new(std::sync::OnceLock::new());
     if should_check_for_update {
@@ -432,18 +451,42 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 let spoken = Arc::clone(&spoken);
                 move || lock_spoken(&spoken).voice.clone()
             }),
-            on_voice: Box::new(move |voice| {
-                let mut spoken = lock_spoken(&spoken);
-                if spoken.voice == voice {
-                    return;
+            on_voice: Box::new({
+                let (spoken, shared) = (Arc::clone(&spoken), Arc::clone(&menu_shared));
+                move |voice| {
+                    let mut spoken = lock_spoken(&spoken);
+                    if spoken.voice == voice {
+                        return;
+                    }
+                    session_log::record("voice", voice);
+                    if let Err(error) = crate::preferences::save_voice(spoken.language, voice) {
+                        tracing::warn!(%error, "could not remember the voice");
+                    }
+                    voice.clone_into(&mut spoken.voice);
+                    // The voice cannot change during a session, so a new one starts.
+                    shared.send(EngineInput::Renew);
                 }
-                session_log::record("voice", voice);
-                if let Err(error) = crate::preferences::save_voice(spoken.language, voice) {
-                    tracing::warn!(%error, "could not remember the voice");
+            }),
+            backend_models: if is_live { osd_engine::gpt_live::BACKEND_MODELS.to_vec() } else { Vec::new() },
+            current_backend: Box::new({
+                let spoken = Arc::clone(&spoken);
+                move || lock_spoken(&spoken).backend_model.clone()
+            }),
+            on_backend: Box::new({
+                let (spoken, shared) = (Arc::clone(&spoken), Arc::clone(&menu_shared));
+                move |model| {
+                    let mut spoken = lock_spoken(&spoken);
+                    if spoken.backend_model == model {
+                        return;
+                    }
+                    session_log::record("backend", model);
+                    if let Err(error) = crate::preferences::save_backend_model(model) {
+                        tracing::warn!(%error, "could not remember the backend model");
+                    }
+                    model.clone_into(&mut spoken.backend_model);
+                    // The running session switches at once; later ones start with it.
+                    shared.send(EngineInput::Backend(model.to_owned()));
                 }
-                voice.clone_into(&mut spoken.voice);
-                // The voice cannot change during a session, so a new one starts.
-                menu_shared.send(EngineInput::Renew);
             }),
             cost: Box::new(move || meter.summary()),
             on_stop: Box::new(move || {
@@ -588,6 +631,9 @@ fn start_key_monitor(
     }
 }
 
+/// How often the conductor checks whether the conversation has been quiet too long.
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
 /// How often the cursor's mood and voice level are brought up to date: about 30 times a
 /// second, so the level moves with the syllables.
 const MOOD_INTERVAL: Duration = Duration::from_millis(33);
@@ -688,11 +734,11 @@ fn spawn_screen_watch(
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
     config: RealtimeConfig,
+    shared: Arc<Shared>,
     spoken: Arc<Mutex<Spoken>>,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
     executor: SharedExecutor,
-    cancel: Arc<AtomicBool>,
     signals: mpsc::Sender<Signal>,
 ) {
     std::thread::spawn(move || {
@@ -700,7 +746,7 @@ fn spawn_network(
         let stop = |failure: Option<&str>| -> ! {
             // With no session behind them, running and queued commands must stop at once.
             IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
-            cancel.store(true, Ordering::SeqCst);
+            shared.cancel.store(true, Ordering::SeqCst);
             release(&executor);
             match failure {
                 Some(reason) => exit_on_failure(reason),
@@ -729,10 +775,15 @@ fn spawn_network(
                 let spoken = lock_spoken(&spoken);
                 config.settings.language = spoken.language;
                 config.settings.voice.clone_from(&spoken.voice);
+                config.backend_model.clone_from(&spoken.backend_model);
             }
-            let result =
-                runtime.block_on(osd_engine::realtime::run_session(config, &mut inputs, &mut on_event));
-            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit | SessionEnd::Renewed));
+            let result = if osd_engine::gpt_live::is_live_model(&config.model) {
+                runtime.block_on(osd_engine::gpt_live::run_session(config, &mut inputs, &mut on_event))
+            } else {
+                runtime.block_on(osd_engine::realtime::run_session(config, &mut inputs, &mut on_event))
+            };
+            let is_planned =
+                matches!(result, Ok(SessionEnd::TimeLimit | SessionEnd::Renewed | SessionEnd::Paused));
             let reason = match result {
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
@@ -740,7 +791,8 @@ fn spawn_network(
                     stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
-                Ok(SessionEnd::Renewed) => "the voice changed".to_owned(),
+                Ok(SessionEnd::Renewed) => "the voice or the backend model changed".to_owned(),
+                Ok(SessionEnd::Paused) => "listening was paused".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 // A service message can quote part of a refused key.
                 Err(error) => batch::without_key(&error.to_string()),
@@ -768,6 +820,10 @@ fn spawn_network(
             // The conductor only stops when the process exits.
             let _ = signals.send(Signal::Reconnecting);
             std::thread::sleep(delay);
+            // A session ended by a pause starts again only when listening resumes.
+            while shared.is_paused.load(Ordering::SeqCst) && !IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             // What was queued for the old session means nothing to the new one.
             while inputs.try_recv().is_ok() {}
         }
@@ -847,6 +903,8 @@ struct Conductor {
     is_reply_interrupted: bool,
     /// Where the cost of the API use is added up.
     meter: Arc<osd_engine::cost::Meter>,
+    /// When the person or the assistant last said or did something, for `--idle-minutes`.
+    last_activity: Instant,
 }
 
 impl Conductor {
@@ -895,6 +953,7 @@ impl Conductor {
                 }
                 Signal::StopKey => {
                     if self.shared.is_paused.swap(false, Ordering::SeqCst) {
+                        self.last_activity = Instant::now();
                         session_log::record(
                             "resume",
                             "listening again, asked for by the keyboard or the menu bar",
@@ -904,16 +963,35 @@ impl Conductor {
                         self.send_work(Work::Picture);
                         continue;
                     }
-                    session_log::record("pause", "asked for by the keyboard or the menu bar");
-                    tracing::info!("stopped and paused by the person");
-                    self.shared.is_paused.store(true, Ordering::SeqCst);
-                    self.interrupt();
-                    // Speech that was coming in when the pause began is not finished; drop it.
-                    self.shared.send(EngineInput::ClearAudio);
-                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    self.pause("asked for by the keyboard or the menu bar");
+                    continue;
+                }
+                Signal::IdleCheck => {
+                    let limit = Duration::from_secs_f64(self.options.idle_minutes * 60.0);
+                    let is_quiet_too_long = self.options.idle_minutes > 0.0
+                        && osd_engine::gpt_live::is_live_model(&self.options.model)
+                        && !self.shared.is_paused.load(Ordering::SeqCst)
+                        && !self.is_reply_active
+                        && self.last_activity.elapsed() >= limit;
+                    if is_quiet_too_long {
+                        // A GPT-Live session is billed by the minute even in silence.
+                        self.pause(&format!(
+                            "no conversation for {} minutes; Escape twice listens again",
+                            self.options.idle_minutes
+                        ));
+                    }
                     continue;
                 }
             };
+            if matches!(
+                event,
+                EngineEvent::UserText { .. }
+                    | EngineEvent::AssistantText(_)
+                    | EngineEvent::CommandLine { .. }
+                    | EngineEvent::SpeechStarted
+            ) {
+                self.last_activity = Instant::now();
+            }
             match event {
                 EngineEvent::Ready => {
                     self.is_ready.store(true, Ordering::SeqCst);
@@ -953,7 +1031,9 @@ impl Conductor {
                     }
                 }
                 EngineEvent::AssistantText(text) => spoken.push_str(&text),
-                EngineEvent::Usage(usage) => self.meter.add(&self.options.model, &usage),
+                EngineEvent::Usage { model, usage } => {
+                    self.meter.add(model.as_deref().unwrap_or(&self.options.model), &usage);
+                }
                 EngineEvent::UserText { item_id, text } => {
                     session_log::record("you", text.trim());
                     let step = self.gate.on_transcript(&item_id, &text);
@@ -1135,6 +1215,19 @@ impl Conductor {
         self.send_work(Work::Picture);
     }
 
+    /// Stops what the assistant is saying and doing and pauses listening, for `why`.
+    fn pause(&mut self, why: &str) {
+        session_log::record("pause", why);
+        tracing::info!(why, "listening paused");
+        self.shared.is_paused.store(true, Ordering::SeqCst);
+        self.interrupt();
+        // Speech that was coming in when the pause began is not finished; drop it.
+        self.shared.send(EngineInput::ClearAudio);
+        // A session billed by the minute ends until listening resumes.
+        self.shared.send(EngineInput::Suspend);
+        self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+    }
+
     /// Waits for the spoken answer to finish playing, then lingers.
     fn wait_for_playback(&self) {
         // Nothing after this point can end a pause, so the rest of the answer is played now.
@@ -1160,11 +1253,12 @@ fn print_line(speaker: &str, text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
 }
 
-/// What `find` needs to ask a vision model where things are.
-/// The language and the voice the assistant speaks with.
+/// The language and the voice the assistant speaks with, and with GPT-Live the backend model
+/// that works on the screen.
 struct Spoken {
     language: osd_engine::Language,
     voice: String,
+    backend_model: String,
 }
 
 /// Locks the choice of language and voice. Each change is complete when made, so a panic
@@ -1173,6 +1267,7 @@ fn lock_spoken(spoken: &Mutex<Spoken>) -> std::sync::MutexGuard<'_, Spoken> {
     spoken.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What `find` needs to ask a vision model where things are.
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
     model: String,

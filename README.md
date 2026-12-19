@@ -100,7 +100,8 @@ Real sessions, recorded on a Mac. The request is the line at the top or bottom o
 ## Install
 
 You need a Mac on macOS 14 or later (Apple silicon or Intel) and an OpenAI API key with access
-to the Realtime API. Sessions are billed to that key.
+to the Realtime API (or to GPT-Live, with `--model gpt-live-1.2`). Sessions are billed to that
+key.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/OpenSkyDrive/openskydrive/main/scripts/install.sh | bash
@@ -233,6 +234,28 @@ flowchart LR
 
 Sessions renew themselves before the service's 60-minute limit, at a quiet moment, with the
 recent conversation carried over.
+
+### With GPT-Live
+
+With a GPT-Live model (`--model gpt-live-1.2`) the conversation and the work are split in two:
+
+- **GPT-Live** holds the spoken conversation. It listens while it speaks and decides when to
+  answer by itself. It never sees the screen.
+- **A backend model** (`gpt-6.3-astra` at low reasoning effort by default; Backend Model in the
+  menu bar switches to `gpt-6-luna` and back, with a slider for the effort, at once and
+  without a new session) gets every request about
+  the computer from it. It uses the same command language through the same `act` tool, and
+  each result comes back to it with a picture of the screen. Its outcome goes back to
+  GPT-Live, which says it.
+
+GPT-Live is billed by the minute for as long as a session is open, silence included
+($0.05 a minute in December 2026), plus the backend's tokens. So pausing with Escape twice
+closes the session, and listening pauses by itself after `--idle-minutes` (5 by default)
+without conversation. Escape twice listens again, with the recent conversation carried over.
+
+Set `OSD_LIVE_TRACE=1` to print what goes to and comes from the service, without the audio;
+`cargo run -p osd-engine --example live_probe -- screen.jpg` tries the protocol without a
+microphone.
 
 ## Command language
 
