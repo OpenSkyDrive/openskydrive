@@ -51,6 +51,9 @@ pub struct RealtimeConfig {
     pub model: String,
     /// Instructions and voice.
     pub settings: SessionSettings,
+    /// With a GPT-Live model, the Responses model it hands the work on the screen to.
+    /// Unused with a realtime model.
+    pub backend_model: String,
     /// End the session after this long, so the caller can start a fresh one before the
     /// service's own limit cuts it off mid-sentence. `None` means no limit.
     pub max_session: Option<std::time::Duration>,
@@ -67,6 +70,8 @@ pub enum SessionEnd {
     TimeLimit,
     /// The app asked for a new connection with [`EngineInput::Renew`].
     Renewed,
+    /// The person paused listening; a GPT-Live session, billed by the minute, ends at once.
+    Paused,
 }
 
 /// Runs one session until `inputs` closes or the connection ends.
@@ -415,6 +420,7 @@ mod tests {
             api_key: ApiKey::new("sk-test"),
             model: String::new(),
             settings: settings(),
+            backend_model: String::new(),
             max_session: None,
         };
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

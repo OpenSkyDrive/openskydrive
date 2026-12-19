@@ -1,0 +1,864 @@
+//! The WebSocket connection to OpenAI's GPT-Live API (`gpt-live-1.2`).
+//!
+//! GPT-Live holds the spoken conversation by itself: it listens while it speaks and decides
+//! when to answer. It cannot see the screen. Work on the computer is delegated to a
+//! Responses model (by default `gpt-6-luna`), which calls the same `act` tool as the realtime
+//! engine. Its results come back with a picture of the screen in the function output.
+//!
+//! The app around the engine thinks in replies that start and end and in finished sentences
+//! of the person. GPT-Live sends neither: transcripts are continuous fragments with no turns.
+//! [`LiveSession`] rebuilds both from quiet moments, so the app's log, cursor and cost work as
+//! with the realtime engine. [`LiveSession`] holds the protocol logic with no I/O, so it is
+//! tested directly; [`run_session`] connects it to the service.
+
+use crate::cost::{self, Usage};
+use crate::instructions::TOOL_NAME;
+use crate::language::Language;
+use crate::protocol::SessionSettings;
+use crate::realtime::{ApiKey, RealtimeConfig, SessionEnd};
+use crate::{EngineError, EngineEvent, EngineInput, SAMPLE_RATE};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+
+/// The service endpoint. The model goes in the first message, not in the address.
+const ENDPOINT: &str = "wss://api.openai.com/v1/live/sessions";
+
+/// The Responses model that does the work on the screen, unless another is chosen.
+pub const DEFAULT_BACKEND_MODEL: &str = "gpt-6-luna";
+
+/// How long the person must be quiet before what they said counts as one finished sentence.
+const SENTENCE_GAP: Duration = Duration::from_millis(900);
+/// How long after its last sound the model counts as having stopped speaking.
+const SPEECH_GAP: Duration = Duration::from_millis(1200);
+/// How often the session looks for the end of a sentence or of speech.
+pub const TICK: Duration = Duration::from_millis(200);
+/// The loudest sample of an output chunk that still counts as silence. The service sends
+/// audio all the time, silence included, since it listens and speaks at once.
+const SILENCE_PEAK: i16 = 32;
+/// The most text one `session.thinking.append` may carry: the service allows 500 tokens.
+const MAX_APPEND_CHARS: usize = 1500;
+
+/// True for a GPT-Live model, which this engine serves instead of the realtime one.
+pub fn is_live_model(model: &str) -> bool {
+    model.starts_with("gpt-live-")
+}
+
+/// What the voice model is told: who it is, that it cannot see the screen, and to delegate.
+pub fn voice_instructions(language: Language) -> String {
+    format!(
+        "You are OpenSkyDrive, a voice assistant that shares the user's Mac. You talk with the user; a backend agent works on their computer for you.
+
+# How to behave
+- Be brief: one short sentence, about a dozen words at most, unless the user asks for more. No greeting, no filler, no repeating the request back, no offers of further help.
+- You cannot see the screen or use the computer yourself. Delegate at once, without asking first, every request that involves the computer: doing something in an app or on the web, typing, clicking, opening, finding, reading or describing what is on the screen, pointing at something. Never guess what is on the screen.
+- While the backend works, say nothing, or at most two or three words. When its result arrives, tell the user the outcome in a few words. Never invent a result the backend did not report.
+- If what you hear is only noise, an unclear sound, or talk that is not meant for you, say nothing.
+- If a request is ambiguous or risky (deleting, sending, buying, changing settings), ask before delegating it.
+- Never say passwords or other secrets aloud.
+
+# Language
+{}",
+        // The part about the command language is for the backend, which uses it.
+        language.instruction().split(" The command language").next().unwrap_or_default()
+    )
+}
+
+/// What the backend model is told: the command language of the realtime engine, plus how it
+/// works behind the voice model.
+pub fn backend_instructions(settings: &SessionSettings) -> String {
+    format!(
+        "{}
+
+# Working behind a voice model
+- A separate voice model talks with the user and hands you their requests about the computer. Your final text goes to it to be said aloud, so make it one short plain sentence with the outcome, without markdown, coordinates or command names.
+- You see the screen only in the pictures that come with the results of `{TOOL_NAME}`. If you have no recent picture, first call `{TOOL_NAME}` with empty `commands`: it only returns a picture.
+- Do the work yourself with `{TOOL_NAME}`, step by step, until the request is done or you must ask the user something; then say so in your final text.",
+        settings.full_instructions()
+    )
+}
+
+/// The `act` tool, declared for the backend model.
+fn act_tool() -> Value {
+    json!({
+        "type": "function",
+        "name": TOOL_NAME,
+        "description": "Use the mouse and keyboard and draw on the user's screen. One command per line; lines run in order. Returns what happened and a picture of the screen afterwards. Empty commands only return a picture.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "commands": { "type": "string", "description": "Command lines separated by newlines; empty to only look." },
+            },
+            "required": ["commands"],
+            "additionalProperties": false,
+        },
+        "strict": true,
+    })
+}
+
+/// The first message: the voice model, the voice, and the backend with its one tool.
+pub fn session_start(model: &str, settings: &SessionSettings, backend_model: &str) -> Value {
+    json!({
+        "type": "session.start",
+        "session": {
+            "model": model,
+            "instructions": voice_instructions(settings.language),
+            "audio": {
+                "format": { "type": "audio/pcm", "rate": SAMPLE_RATE },
+                "output": { "voice": settings.voice },
+            },
+            "speech_eagerness": "medium",
+            "delegation": {
+                "type": "responses",
+                // Waiting the longest allowed before an automatic acknowledgement keeps the
+                // voice from announcing quick work that is done before it would speak.
+                "acknowledgement_delay_ms": 800,
+                "responses": {
+                    "model": backend_model,
+                    "instructions": backend_instructions(settings),
+                    "tools": [act_tool()],
+                    "tool_choice": "auto",
+                    "parallel_tool_calls": false,
+                    // Measured with the locator: "low" keeps clicks exact without being slow.
+                    "reasoning": { "effort": "low" },
+                },
+            },
+        },
+    })
+}
+
+/// Text the voice model takes into account without being asked to speak; `null` delegation
+/// makes it apply to the whole session.
+fn thinking(content: &str) -> Value {
+    json!({ "type": "session.thinking.append", "delegation_id": null, "content": clip(content) })
+}
+
+/// An instruction for the voice model from now on. It can cut off speech in progress.
+fn instruction(content: &str) -> Value {
+    json!({ "type": "session.instructions.append", "delegation_id": null, "content": clip(content) })
+}
+
+/// The last part of `text` that fits in one append, cut at a character boundary.
+fn clip(text: &str) -> String {
+    let count = text.chars().count();
+    text.chars().skip(count.saturating_sub(MAX_APPEND_CHARS)).collect()
+}
+
+fn image(jpeg: &[u8]) -> Value {
+    json!({ "type": "input_image", "image_url": format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)), "detail": "high" })
+}
+
+/// The result of one `act` call for the backend: the report, then the pictures.
+pub fn call_output(call_id: &str, report: &str, picture: Option<&[u8]>, zoom: Option<&[u8]>) -> Value {
+    let mut output = vec![json!({ "type": "input_text", "text": report })];
+    if let Some(jpeg) = picture {
+        output.push(json!({ "type": "input_text", "text": "The screen after the commands:" }));
+        output.push(image(jpeg));
+    }
+    if let Some(jpeg) = zoom {
+        output.push(json!({ "type": "input_text", "text": "The enlarged area you asked for:" }));
+        output.push(image(jpeg));
+    }
+    json!({
+        "type": "response.item.create",
+        "item": { "type": "function_call_output", "call_id": call_id, "output": output },
+    })
+}
+
+/// Protocol state for one connection.
+#[derive(Debug)]
+pub struct LiveSession {
+    settings: SessionSettings,
+    backend_model: String,
+    is_ready: bool,
+    /// Backend responses that started and have not ended.
+    backend_responses: HashSet<String>,
+    /// `act` calls handed to the app whose results have not come back.
+    pending_calls: HashSet<String>,
+    /// What the person said since the last finished sentence.
+    heard: String,
+    last_heard: Option<Instant>,
+    sentences: u64,
+    /// When the voice model last sent sound or words.
+    last_spoken: Option<Instant>,
+    /// A reply was reported to the app as started and not yet as ended.
+    is_reply_reported: bool,
+    /// The session's billed seconds already reported, to turn running totals into steps.
+    billed_active: u64,
+    billed_paused: u64,
+}
+
+impl LiveSession {
+    /// Creates the state for a new connection.
+    pub fn new(settings: SessionSettings, backend_model: &str) -> Self {
+        Self {
+            settings,
+            backend_model: backend_model.to_owned(),
+            is_ready: false,
+            backend_responses: HashSet::new(),
+            pending_calls: HashSet::new(),
+            heard: String::new(),
+            last_heard: None,
+            sentences: 0,
+            last_spoken: None,
+            is_reply_reported: false,
+            billed_active: 0,
+            billed_paused: 0,
+        }
+    }
+
+    /// True while the backend is working or waits for a result, or the model is speaking. A
+    /// session should not be ended while this holds.
+    pub fn is_busy(&self, now: Instant) -> bool {
+        !self.backend_responses.is_empty() || !self.pending_calls.is_empty() || self.is_speaking(now)
+    }
+
+    fn is_speaking(&self, now: Instant) -> bool {
+        self.last_spoken.is_some_and(|last| now.saturating_duration_since(last) < SPEECH_GAP)
+    }
+
+    /// The messages to send for one input from the app.
+    pub fn outgoing(&mut self, input: EngineInput) -> Vec<Value> {
+        match input {
+            EngineInput::Audio(samples) => {
+                let bytes: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+                vec![json!({ "type": "session.input_audio.append", "audio": STANDARD.encode(bytes) })]
+            }
+            EngineInput::CallResult { call_id, report, picture, zoom, should_reply: _ } => {
+                // A result is owed for every call, also when the person interrupted: the
+                // backend cannot go on without it, and the report says what happened.
+                if !self.pending_calls.remove(&call_id) {
+                    return Vec::new();
+                }
+                let mut messages = vec![call_output(&call_id, &report, picture.as_deref(), zoom.as_deref())];
+                if self.pending_calls.is_empty() {
+                    messages.push(json!({ "type": "response.create" }));
+                }
+                messages
+            }
+            EngineInput::Text(text) => vec![thinking(&format!(
+                "The user typed this instead of saying it: {text}\nTreat it as said aloud and act on it now."
+            ))],
+            EngineInput::Context(text) => vec![thinking(&text)],
+            // The app also cancels when a session is renewed; a new session has nothing to stop.
+            EngineInput::Cancel if !self.is_busy(Instant::now()) => Vec::new(),
+            EngineInput::Cancel => vec![instruction(
+                "The user just pressed stop. Stop speaking now and drop the task in progress. When the user speaks again, carry on normally.",
+            )],
+            EngineInput::Language(language) => {
+                if language == self.settings.language {
+                    return Vec::new();
+                }
+                self.settings.language = language;
+                if !self.is_ready {
+                    // The session is not started yet; `session.start` carries the language.
+                    return Vec::new();
+                }
+                vec![
+                    instruction(&format!(
+                        "From now on: {}",
+                        voice_instructions(language).rsplit("# Language\n").next().unwrap_or_default()
+                    )),
+                    json!({
+                        "type": "session.update",
+                        "session": { "delegation": { "type": "responses", "responses": {
+                            "model": self.backend_model,
+                            "instructions": backend_instructions(&self.settings),
+                        } } },
+                    }),
+                ]
+            }
+            // The service hears and pictures the conversation itself: it detects turns, so
+            // the app's own turn-taking has nothing to send. Pictures reach the backend with
+            // each result instead.
+            EngineInput::Picture(_)
+            | EngineInput::Reply
+            | EngineInput::Discard(_)
+            | EngineInput::Words(_)
+            | EngineInput::ClearAudio
+            | EngineInput::Renew
+            | EngineInput::Suspend => Vec::new(),
+        }
+    }
+
+    /// Handles one message from the service: the messages to send back and the events for
+    /// the app.
+    pub fn incoming(&mut self, text: &str, now: Instant) -> (Vec<Value>, Vec<EngineEvent>) {
+        let Ok(event) = serde_json::from_str::<Value>(text) else {
+            return (Vec::new(), Vec::new());
+        };
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
+        let mut events = Vec::new();
+        let mut outgoing = Vec::new();
+        match kind {
+            "session.started" if !self.is_ready => {
+                self.is_ready = true;
+                events.push(EngineEvent::Ready);
+            }
+            "session.output_audio.delta" => {
+                let samples: Vec<i16> = event
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .and_then(|delta| STANDARD.decode(delta).ok())
+                    .map(|bytes| {
+                        bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect()
+                    })
+                    .unwrap_or_default();
+                // Silence is not passed on: played, it would look like speech to the app, keep
+                // the cursor speaking and, without echo cancellation, mute the microphone.
+                if samples.iter().all(|sample| sample.unsigned_abs() <= SILENCE_PEAK.unsigned_abs()) {
+                    return (outgoing, events);
+                }
+                self.spoke(now, &mut events);
+                events.push(EngineEvent::Audio(samples));
+            }
+            "session.output_transcript.delta" => {
+                self.spoke(now, &mut events);
+                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                    events.push(EngineEvent::AssistantText(delta.to_owned()));
+                }
+            }
+            "session.input_transcript.delta" => {
+                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                    self.heard.push_str(delta);
+                    self.last_heard = Some(now);
+                }
+            }
+            "session.usage.updated" | "session.closed" => {
+                if let Some(usage) = self.billed_step(&event) {
+                    events.push(EngineEvent::Usage { model: None, usage });
+                }
+            }
+            "response.event" => {
+                if let Some(nested) = event.get("event") {
+                    self.backend_event(nested, &mut outgoing, &mut events);
+                }
+            }
+            "error" => {
+                let message = event
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the service reported an error")
+                    .to_owned();
+                events.push(EngineEvent::Error(message));
+            }
+            _ => {}
+        }
+        (outgoing, events)
+    }
+
+    /// The voice model made a sound or said a word: a reply has started, if none had.
+    fn spoke(&mut self, now: Instant, events: &mut Vec<EngineEvent>) {
+        self.last_spoken = Some(now);
+        if !std::mem::replace(&mut self.is_reply_reported, true) {
+            events.push(EngineEvent::ResponseStarted { is_cancelled: false });
+        }
+    }
+
+    fn backend_event(&mut self, event: &Value, outgoing: &mut Vec<Value>, events: &mut Vec<EngineEvent>) {
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
+        let response_id =
+            || event.pointer("/response/id").and_then(Value::as_str).unwrap_or("response").to_owned();
+        match kind {
+            "response.created" => {
+                self.backend_responses.insert(response_id());
+                self.is_reply_reported = true;
+                // Also when a reply is already shown: a new step of the backend is the reply
+                // the app waits for after a result.
+                events.push(EngineEvent::ResponseStarted { is_cancelled: false });
+            }
+            "response.completed" | "response.failed" | "response.incomplete" | "response.cancelled" => {
+                self.backend_responses.remove(&response_id());
+                if let Some(usage) = event.get("response").and_then(cost::from_response) {
+                    events.push(EngineEvent::Usage { model: Some(self.backend_model.clone()), usage });
+                }
+                if kind == "response.failed" {
+                    let message = event
+                        .pointer("/response/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the backend could not finish the task");
+                    events.push(EngineEvent::Error(format!("backend: {message}")));
+                }
+            }
+            "response.output_item.done" => {
+                let Some(item) = event.get("item") else { return };
+                if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                    return;
+                }
+                let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                if call_id.is_empty() {
+                    return;
+                }
+                if item.get("name").and_then(Value::as_str) != Some(TOOL_NAME) {
+                    // Only `act` exists; anything else gets an answer so the backend can go on.
+                    let report = format!("there is no such tool; use `{TOOL_NAME}`");
+                    outgoing.push(call_output(&call_id, &report, None, None));
+                    if self.pending_calls.is_empty() {
+                        outgoing.push(json!({ "type": "response.create" }));
+                    }
+                    return;
+                }
+                let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or_default();
+                let commands = serde_json::from_str::<Value>(arguments).ok().and_then(|arguments| {
+                    arguments.get("commands").and_then(Value::as_str).map(str::to_owned)
+                });
+                self.pending_calls.insert(call_id.clone());
+                for line in commands.as_deref().unwrap_or_default().lines() {
+                    let line = line.trim_end();
+                    if !line.trim().is_empty() {
+                        events.push(EngineEvent::CommandLine {
+                            call_id: call_id.clone(),
+                            line: line.to_owned(),
+                        });
+                    }
+                }
+                events.push(EngineEvent::CallFinished { call_id, is_complete: commands.is_some() });
+            }
+            "error" => {
+                let message =
+                    event.get("message").and_then(Value::as_str).unwrap_or("the backend reported an error");
+                events.push(EngineEvent::Error(format!("backend: {message}")));
+            }
+            _ => {}
+        }
+    }
+
+    /// Turns the running totals of a usage report into the seconds since the last one.
+    fn billed_step(&mut self, event: &Value) -> Option<Usage> {
+        let usage = event.get("usage")?;
+        let total = usage.get("seconds").and_then(Value::as_u64)?;
+        // Without a breakdown, the standby time is what was last reported, and the rest active.
+        let paused = usage.get("paused_seconds").and_then(Value::as_u64).unwrap_or(self.billed_paused);
+        let active =
+            usage.get("active_seconds").and_then(Value::as_u64).unwrap_or(total.saturating_sub(paused));
+        let step = Usage::Live {
+            active_seconds: active.saturating_sub(self.billed_active),
+            paused_seconds: paused.saturating_sub(self.billed_paused),
+        };
+        self.billed_active = self.billed_active.max(active);
+        self.billed_paused = self.billed_paused.max(paused);
+        (step != Usage::Live { active_seconds: 0, paused_seconds: 0 }).then_some(step)
+    }
+
+    /// Called every [`TICK`]: reports a finished sentence of the person after a quiet
+    /// moment, and the end of a reply once nothing is spoken or worked on.
+    pub fn tick(&mut self, now: Instant) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        let is_sentence_over =
+            self.last_heard.is_some_and(|last| now.saturating_duration_since(last) >= SENTENCE_GAP);
+        if is_sentence_over && !self.heard.trim().is_empty() {
+            self.sentences += 1;
+            events.push(EngineEvent::UserText {
+                item_id: format!("live-{}", self.sentences),
+                text: std::mem::take(&mut self.heard),
+            });
+            self.last_heard = None;
+        }
+        let is_working = !self.backend_responses.is_empty() || self.is_speaking(now);
+        if self.is_reply_reported && !is_working {
+            self.is_reply_reported = false;
+            events.push(EngineEvent::ResponseDone {
+                status: "completed".to_owned(),
+                is_followup_requested: false,
+            });
+        }
+        events
+    }
+}
+
+/// Runs one session and says why it ended, like [`crate::realtime::run_session`].
+///
+/// # Errors
+/// Returns an error when the connection cannot be opened, the service does not start the
+/// session in time, or the connection breaks.
+pub async fn run_session(
+    config: RealtimeConfig,
+    inputs: &mut UnboundedReceiver<EngineInput>,
+    on_event: &mut (dyn FnMut(EngineEvent) -> bool + Send),
+) -> Result<SessionEnd, EngineError> {
+    const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+    const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+    const RENEWAL_GRACE: Duration = Duration::from_secs(4 * 60);
+
+    let backend_model = if config.backend_model.trim().is_empty() {
+        DEFAULT_BACKEND_MODEL.to_owned()
+    } else {
+        config.backend_model.trim().to_owned()
+    };
+    let mut request =
+        ENDPOINT.into_client_request().map_err(|error| EngineError::Connection(error.to_string()))?;
+    let key: &ApiKey = &config.api_key;
+    let mut bearer =
+        HeaderValue::from_str(&format!("Bearer {}", key.expose())).map_err(|_| EngineError::InvalidKey)?;
+    bearer.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, bearer);
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (socket, _) = tokio::time::timeout(SETUP_TIMEOUT, tokio_tungstenite::connect_async(request))
+        .await
+        .map_err(|_| EngineError::Connection("the service did not answer in time".to_owned()))?
+        .map_err(|error| EngineError::Connection(error.to_string()))?;
+    let (mut writer, mut reader) = socket.split();
+
+    let mut session = LiveSession::new(config.settings.clone(), &backend_model);
+    let start = session_start(&config.model, &config.settings, &backend_model);
+    let send = |message: Value| Message::Text(message.to_string().into());
+    trace("->", "session.start");
+    tokio::time::timeout(SEND_TIMEOUT, writer.send(send(start)))
+        .await
+        .map_err(|_| EngineError::Connection("the service did not accept the session in time".to_owned()))?
+        .map_err(|error| EngineError::Connection(error.to_string()))?;
+
+    let max_session = config.max_session;
+    let time_limit = async {
+        match max_session {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    let hard_limit = async {
+        match max_session {
+            Some(limit) => tokio::time::sleep(limit.saturating_add(RENEWAL_GRACE)).await,
+            None => std::future::pending().await,
+        }
+    };
+    let ready_deadline = tokio::time::sleep(SETUP_TIMEOUT);
+    tokio::pin!(time_limit, hard_limit, ready_deadline);
+    let mut ticks = tokio::time::interval(TICK);
+    let (mut is_ready, mut is_renewal_due, mut is_renewal_requested) = (false, false, false);
+
+    let end = loop {
+        let mut events = Vec::new();
+        let outgoing: Vec<Value> = tokio::select! {
+            () = &mut time_limit, if !is_renewal_due => {
+                is_renewal_due = true;
+                Vec::new()
+            }
+            () = &mut hard_limit => break SessionEnd::TimeLimit,
+            () = &mut ready_deadline, if !is_ready => {
+                return Err(EngineError::Connection("the service did not start the session in time".to_owned()));
+            }
+            _ = ticks.tick() => {
+                events = session.tick(Instant::now());
+                Vec::new()
+            }
+            input = inputs.recv() => match input {
+                Some(EngineInput::Renew) => {
+                    is_renewal_due = true;
+                    is_renewal_requested = true;
+                    Vec::new()
+                }
+                // A session costs by the minute even in silence, so it ends now; the app
+                // starts a new one when listening resumes.
+                Some(EngineInput::Suspend) => break SessionEnd::Paused,
+                Some(input) => session.outgoing(input),
+                None => break SessionEnd::InputsClosed,
+            },
+            message = reader.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    trace("<-", text.as_str());
+                    if text.as_str().contains("\"session.closed\"") {
+                        let (_, closing) = session.incoming(text.as_str(), Instant::now());
+                        for event in closing {
+                            let _ = on_event(event);
+                        }
+                        break SessionEnd::ServerClosed;
+                    }
+                    let (outgoing, new_events) = session.incoming(text.as_str(), Instant::now());
+                    events = new_events;
+                    outgoing
+                }
+                Some(Ok(Message::Close(_))) | None => break SessionEnd::ServerClosed,
+                Some(Ok(_)) => Vec::new(),
+                Some(Err(error)) => return Err(EngineError::Connection(error.to_string())),
+            },
+        };
+        for event in events {
+            is_ready |= matches!(event, EngineEvent::Ready);
+            if !on_event(event) {
+                return Ok(SessionEnd::InputsClosed);
+            }
+        }
+        for message in outgoing {
+            trace("->", message.get("type").and_then(Value::as_str).unwrap_or_default());
+            tokio::time::timeout(SEND_TIMEOUT, writer.send(send(message)))
+                .await
+                .map_err(|_| {
+                    EngineError::Connection("the service did not accept a message in time".to_owned())
+                })?
+                .map_err(|error| EngineError::Connection(error.to_string()))?;
+        }
+        if is_renewal_due && !session.is_busy(Instant::now()) {
+            break if is_renewal_requested { SessionEnd::Renewed } else { SessionEnd::TimeLimit };
+        }
+    };
+    // Closing is a courtesy; the session is over either way. `session.close` ends billing at
+    // once instead of when the service notices the socket is gone.
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, writer.send(send(json!({ "type": "session.close" })))).await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, writer.close()).await;
+    Ok(end)
+}
+
+/// With `OSD_LIVE_TRACE` set, prints what goes to and comes from the service to standard
+/// error, for trying the protocol out: messages from the service without their audio, and
+/// only the type of the app's own, whose pictures would fill the screen.
+fn trace(direction: &str, text: &str) {
+    static IS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*IS_ON.get_or_init(|| std::env::var_os("OSD_LIVE_TRACE").is_some())
+        || text.contains("output_audio.delta")
+    {
+        return;
+    }
+    let shown: String = text.chars().take(600).collect();
+    eprintln!("{direction} {shown}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(language: Language) -> SessionSettings {
+        SessionSettings { instructions: "COMMANDS".to_owned(), voice: "alloy".to_owned(), language }
+    }
+
+    fn started() -> (LiveSession, Instant) {
+        let mut session = LiveSession::new(settings(Language::Italian), "gpt-6-luna");
+        let now = Instant::now();
+        let (_, events) = session.incoming(r#"{"type":"session.started","session":{"id":"live_1"}}"#, now);
+        assert_eq!(events, vec![EngineEvent::Ready]);
+        (session, now)
+    }
+
+    fn backend(event: &Value) -> String {
+        json!({ "type": "response.event", "delegation_id": "del_1", "event": event }).to_string()
+    }
+
+    #[test]
+    fn only_gpt_live_models_use_this_engine() {
+        assert!(is_live_model("gpt-live-1.2"));
+        assert!(!is_live_model("gpt-realtime-2.1"));
+    }
+
+    #[test]
+    fn the_start_message_sets_voice_format_and_the_backend_tool() {
+        let start = session_start("gpt-live-1.2", &settings(Language::Italian), "gpt-6-luna");
+        assert_eq!(start["type"], "session.start");
+        assert_eq!(start["session"]["model"], "gpt-live-1.2");
+        assert_eq!(start["session"]["audio"]["output"]["voice"], "alloy");
+        assert_eq!(start["session"]["audio"]["format"]["rate"], 24_000);
+        let delegation = &start["session"]["delegation"];
+        assert_eq!(delegation["type"], "responses");
+        assert_eq!(delegation["responses"]["model"], "gpt-6-luna");
+        assert_eq!(delegation["responses"]["tools"][0]["name"], TOOL_NAME);
+        let backend = delegation["responses"]["instructions"].as_str().expect("instructions");
+        assert!(backend.starts_with("COMMANDS"));
+        assert!(backend.contains("Speak Italian"));
+        let voice = start["session"]["instructions"].as_str().expect("instructions");
+        assert!(voice.contains("Delegate at once"));
+        assert!(voice.contains("Speak Italian"));
+        assert!(!voice.contains("command language"), "{voice}");
+    }
+
+    #[test]
+    fn an_act_call_becomes_command_lines_and_its_result_resumes_the_backend() {
+        let (mut session, now) = started();
+        let (_, events) =
+            session.incoming(&backend(&json!({"type":"response.created","response":{"id":"resp_1"}})), now);
+        assert_eq!(events, vec![EngineEvent::ResponseStarted { is_cancelled: false }]);
+        let call = json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"act","arguments":"{\"commands\":\"click on the search field\\npress return\\n\"}"}});
+        let (outgoing, events) = session.incoming(&backend(&call), now);
+        assert!(outgoing.is_empty());
+        assert_eq!(
+            events,
+            vec![
+                EngineEvent::CommandLine {
+                    call_id: "call_1".to_owned(),
+                    line: "click on the search field".to_owned()
+                },
+                EngineEvent::CommandLine { call_id: "call_1".to_owned(), line: "press return".to_owned() },
+                EngineEvent::CallFinished { call_id: "call_1".to_owned(), is_complete: true },
+            ]
+        );
+        let done = json!({"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":1000,"output_tokens":10}}});
+        let (_, events) = session.incoming(&backend(&done), now);
+        assert!(
+            matches!(&events[..], [EngineEvent::Usage { model: Some(model), .. }] if model == "gpt-6-luna")
+        );
+        assert!(session.is_busy(now), "a result is still owed");
+        let messages = session.outgoing(EngineInput::CallResult {
+            call_id: "call_1".to_owned(),
+            report: "2 commands ran.".to_owned(),
+            picture: Some(vec![0xff, 0xd8]),
+            zoom: None,
+            should_reply: true,
+        });
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["item"]["type"], "function_call_output");
+        assert_eq!(messages[0]["item"]["call_id"], "call_1");
+        assert_eq!(messages[0]["item"]["output"][2]["image_url"], "data:image/jpeg;base64,/9g=");
+        assert_eq!(messages[1]["type"], "response.create");
+        assert!(!session.is_busy(now));
+        // A result for an unknown call sends nothing.
+        assert!(
+            session
+                .outgoing(EngineInput::CallResult {
+                    call_id: "call_1".to_owned(),
+                    report: String::new(),
+                    picture: None,
+                    zoom: None,
+                    should_reply: true,
+                })
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn empty_commands_only_ask_for_a_picture() {
+        let (mut session, now) = started();
+        let call = json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"act","arguments":"{\"commands\":\"\"}"}});
+        let (_, events) = session.incoming(&backend(&call), now);
+        assert_eq!(events, vec![EngineEvent::CallFinished { call_id: "c".to_owned(), is_complete: true }]);
+    }
+
+    #[test]
+    fn another_tool_is_answered_at_once() {
+        let (mut session, now) = started();
+        let call = json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"other","arguments":"{}"}});
+        let (outgoing, events) = session.incoming(&backend(&call), now);
+        assert!(events.is_empty());
+        assert_eq!(outgoing[0]["item"]["call_id"], "c");
+        assert_eq!(outgoing[1]["type"], "response.create");
+    }
+
+    #[test]
+    fn speech_starts_a_reply_that_ends_after_a_quiet_moment() {
+        let (mut session, now) = started();
+        let (_, events) =
+            session.incoming(r#"{"type":"session.output_transcript.delta","delta":"Fatto."}"#, now);
+        assert_eq!(
+            events,
+            vec![
+                EngineEvent::ResponseStarted { is_cancelled: false },
+                EngineEvent::AssistantText("Fatto.".to_owned())
+            ]
+        );
+        let (_, events) =
+            session.incoming(r#"{"type":"session.output_audio.delta","delta":"6AMY/A=="}"#, now);
+        assert_eq!(events, vec![EngineEvent::Audio(vec![1000, -1000])]);
+        assert!(session.tick(now + Duration::from_millis(500)).is_empty());
+        assert_eq!(
+            session.tick(now + SPEECH_GAP),
+            vec![EngineEvent::ResponseDone { status: "completed".to_owned(), is_followup_requested: false }]
+        );
+        assert!(session.tick(now + SPEECH_GAP * 2).is_empty());
+    }
+
+    #[test]
+    fn silence_from_the_service_is_not_speech() {
+        let (mut session, now) = started();
+        // Four zero samples, then four near-silent ones.
+        let (_, events) =
+            session.incoming(r#"{"type":"session.output_audio.delta","delta":"AAAAAAAAAAA="}"#, now);
+        assert!(events.is_empty());
+        let (_, events) =
+            session.incoming(r#"{"type":"session.output_audio.delta","delta":"AQD//wIA/v8="}"#, now);
+        assert!(events.is_empty());
+        assert!(!session.is_busy(now));
+    }
+
+    #[test]
+    fn what_the_person_says_is_reported_after_a_pause() {
+        let (mut session, now) = started();
+        session.incoming(
+            r#"{"type":"session.input_transcript.delta","delta":"Apri ","start_ms":0,"end_ms":1}"#,
+            now,
+        );
+        session.incoming(
+            r#"{"type":"session.input_transcript.delta","delta":"Safari.","start_ms":1,"end_ms":2}"#,
+            now,
+        );
+        assert!(session.tick(now + Duration::from_millis(300)).is_empty());
+        assert_eq!(
+            session.tick(now + SENTENCE_GAP),
+            vec![EngineEvent::UserText { item_id: "live-1".to_owned(), text: "Apri Safari.".to_owned() }]
+        );
+    }
+
+    #[test]
+    fn running_usage_totals_become_steps() {
+        let (mut session, now) = started();
+        let (_, events) = session.incoming(r#"{"type":"session.usage.updated","usage":{"seconds":30}}"#, now);
+        assert_eq!(
+            events,
+            vec![EngineEvent::Usage {
+                model: None,
+                usage: Usage::Live { active_seconds: 30, paused_seconds: 0 }
+            }]
+        );
+        let (_, events) = session.incoming(
+            r#"{"type":"session.usage.updated","usage":{"seconds":50,"active_seconds":40,"paused_seconds":10}}"#,
+            now,
+        );
+        assert_eq!(
+            events,
+            vec![EngineEvent::Usage {
+                model: None,
+                usage: Usage::Live { active_seconds: 10, paused_seconds: 10 }
+            }]
+        );
+        let (_, events) = session.incoming(r#"{"type":"session.usage.updated","usage":{"seconds":50}}"#, now);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn a_new_language_is_appended_and_given_to_the_backend() {
+        let (mut session, _) = started();
+        let messages = session.outgoing(EngineInput::Language(Language::English));
+        assert_eq!(messages[0]["type"], "session.instructions.append");
+        assert!(messages[0]["content"].as_str().is_some_and(|text| text.contains("Speak English")));
+        assert_eq!(messages[1]["type"], "session.update");
+        assert!(
+            messages[1]["session"]["delegation"]["responses"]["instructions"]
+                .as_str()
+                .is_some_and(|text| text.contains("Speak English"))
+        );
+        assert!(session.outgoing(EngineInput::Language(Language::English)).is_empty());
+    }
+
+    #[test]
+    fn stop_and_typed_text_go_to_the_voice_model() {
+        let (mut session, _) = started();
+        assert!(session.outgoing(EngineInput::Cancel).is_empty(), "nothing to stop");
+        session.incoming(r#"{"type":"session.output_transcript.delta","delta":"Sto"}"#, Instant::now());
+        assert_eq!(session.outgoing(EngineInput::Cancel)[0]["type"], "session.instructions.append");
+        let typed = session.outgoing(EngineInput::Text("apri Safari".to_owned()));
+        assert_eq!(typed[0]["type"], "session.thinking.append");
+        assert_eq!(typed[0]["delegation_id"], Value::Null);
+        assert!(session.outgoing(EngineInput::Reply).is_empty());
+    }
+
+    #[test]
+    fn long_context_keeps_its_end() {
+        let text = "a".repeat(MAX_APPEND_CHARS) + "END";
+        let clipped = clip(&text);
+        assert_eq!(clipped.chars().count(), MAX_APPEND_CHARS);
+        assert!(clipped.ends_with("END"));
+    }
+
+    #[test]
+    fn an_error_reaches_the_app() {
+        let (mut session, now) = started();
+        let (_, events) = session
+            .incoming(r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#, now);
+        assert_eq!(events, vec![EngineEvent::Error("bad".to_owned())]);
+    }
+}

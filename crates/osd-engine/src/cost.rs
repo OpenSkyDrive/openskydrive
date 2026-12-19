@@ -1,7 +1,7 @@
 //! What the API use costs: the tokens each answer reports, priced by model.
 //!
 //! The prices are OpenAI's list prices in US dollars, copied from the model pages of the API
-//! documentation in December 2026. They are an estimate: discounts, taxes and price changes
+//! documentation in December 2026 (GPT-Live-1.2 from its model page of 19 December). They are an estimate: discounts, taxes and price changes
 //! are not known here.
 
 use serde_json::Value;
@@ -37,6 +37,13 @@ pub enum Usage {
         text_in: u64,
         /// Text tokens written.
         text_out: u64,
+    },
+    /// A stretch of a GPT-Live session, billed by the second whether anyone speaks or not.
+    Live {
+        /// Seconds of active inference.
+        active_seconds: u64,
+        /// Seconds on standby, at the lower rate.
+        paused_seconds: u64,
     },
     /// One answer of a text model through the Responses API, pictures included in `input`.
     Text {
@@ -85,6 +92,11 @@ fn realtime_prices(model: &str) -> Option<RealtimePrices> {
     })
 }
 
+/// US dollars per minute of a GPT-Live session: active, then on standby. Video is not used.
+fn live_prices(model: &str) -> Option<(f64, f64)> {
+    is_model(model, "gpt-live-1.2").then_some((0.05, 0.02))
+}
+
 fn text_prices(model: &str) -> Option<TextPrices> {
     is_model(model, "gpt-6-luna").then_some(TextPrices { input: 0.1, cached_input: 0.01, output: 0.5 })
 }
@@ -127,6 +139,10 @@ pub fn price(model: &str, usage: &Usage) -> Option<f64> {
         }
         Usage::Transcription { audio_in, text_in, text_out } => {
             Some(per_million(audio_in, 3.0) + per_million(text_in, 1.25) + per_million(text_out, 5.0))
+        }
+        Usage::Live { active_seconds, paused_seconds } => {
+            let (active, paused) = live_prices(model)?;
+            Some(active_seconds as f64 * active / 60.0 + paused_seconds as f64 * paused / 60.0)
         }
         Usage::Text { input, cached_input, output } => {
             let prices = text_prices(model)?;
@@ -273,6 +289,14 @@ mod tests {
         let body = json!({ "usage": { "input_tokens": 2_000_000, "input_tokens_details": { "cached_tokens": 1_000_000 }, "output_tokens": 1_000_000 } });
         let cost = price("gpt-6-luna", &from_response(&body).expect("usage")).expect("priced");
         assert!((cost - (0.1 + 0.01 + 0.5)).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_live_session_is_priced_by_the_minute() {
+        let usage = Usage::Live { active_seconds: 120, paused_seconds: 60 };
+        let cost = price("gpt-live-1.2", &usage).expect("priced");
+        assert!((cost - (0.10 + 0.02)).abs() < 1e-9, "{cost}");
+        assert_eq!(price("gpt-live-1.1", &usage), None);
     }
 
     #[test]

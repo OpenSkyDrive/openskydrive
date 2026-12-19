@@ -147,9 +147,18 @@ struct OpenOptions {
 /// Options for the `start` subcommand.
 #[derive(Debug, clap::Args)]
 struct StartOptions {
-    /// The realtime model to talk to.
-    #[arg(long, default_value = "gpt-realtime-2.1")]
+    /// The voice model to talk to: a GPT-Live model such as `gpt-live-1.2`, which hands the
+    /// work on the screen to `--backend-model`, or a realtime model such as
+    /// `gpt-realtime-2.1`, which does everything itself.
+    #[arg(long, default_value = "gpt-live-1.2")]
     model: String,
+    /// With a GPT-Live model, which is billed by the minute even in silence: pause listening
+    /// after this many minutes without conversation. 0 never pauses.
+    #[arg(long, default_value_t = 5.0, value_parser = parse_seconds)]
+    idle_minutes: f64,
+    /// With a GPT-Live model: the Responses model that works on the screen for it.
+    #[arg(long, default_value = osd_engine::gpt_live::DEFAULT_BACKEND_MODEL)]
+    backend_model: String,
     /// The voice the model speaks with at start, such as `marin` or `alloy`. Without it, the
     /// one last chosen in the menu bar for the language is used, else `marin` in English and
     /// `alloy` in Italian. It can be changed from the menu bar.

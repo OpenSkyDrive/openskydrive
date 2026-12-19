@@ -10,6 +10,12 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **GPT-Live engine, now the default:** `gpt-live-1.2` holds the conversation and hands work
+  on the screen to a Responses model (`--backend-model`, `gpt-6-luna`), which drives the
+  same `act` tool and gets a picture with each result (`osd-engine/src/gpt_live.rs`). The
+  realtime engine stays available with `--model gpt-realtime-2.1`. Pausing closes a GPT-Live
+  session, billed by the minute, and `--idle-minutes` (5) pauses after a quiet spell. The
+  menu's cost counts GPT-Live minutes and backend tokens.
 - **Language and voice in the menu bar:** Language switches between English and Italian
   at once, for both what is heard and what is said; Voice picks one of the ten realtime
   voices for the current language (`marin` in English and `alloy` in Italian at first).
