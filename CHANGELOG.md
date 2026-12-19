@@ -11,7 +11,7 @@ the version and date.
 
 ### Added
 - **GPT-Live engine, now the default:** `gpt-live-1.2` holds the conversation and hands work
-  on the screen to a Responses model (`--backend-model`, `gpt-6-luna`), which drives the
+  on the screen to a Responses model (`--backend-model`, `gpt-6.3-astra`), which drives the
   same `act` tool and gets a picture with each result (`osd-engine/src/gpt_live.rs`). The
   realtime engine stays available with `--model gpt-realtime-2.1`. Pausing closes a GPT-Live
   session, billed by the minute, and `--idle-minutes` (5) pauses after a quiet spell. The
@@ -31,6 +31,10 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
+- **GPT-6.3 Astra instead of GPT-6 Luna** for the backend and for finding things by
+  description (`--locator-model`). It costs about 80 times as much per token ($8 in, $40
+  out per million); the menu's cost now also counts cache writes, which Astra bills at $10
+  per million.
 - **Escape twice pauses:** it stops what the assistant is doing as before, and also stops
   listening and looking until it is pressed twice again; the cursor hides meanwhile. The
   menu's Stop line became Pause Listening / Resume Listening.

@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (width, height): (u32, u32) = (width.parse()?, height.parse()?);
     let api_key = ApiKey::new(&std::env::var("OPENAI_API_KEY")?);
-    let model = std::env::var("OSD_LOCATOR_MODEL").unwrap_or_else(|_| "gpt-6-luna".to_owned());
+    let model = std::env::var("OSD_LOCATOR_MODEL").unwrap_or_else(|_| "gpt-6.3-astra".to_owned());
     let runs: usize = std::env::var("OSD_PROBE_RUNS").ok().and_then(|runs| runs.parse().ok()).unwrap_or(3);
     let jpeg = std::fs::read(path)?;
     let wanted = targets(wanted);

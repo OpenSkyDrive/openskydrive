@@ -2,7 +2,7 @@
 //!
 //! GPT-Live holds the spoken conversation by itself: it listens while it speaks and decides
 //! when to answer. It cannot see the screen. Work on the computer is delegated to a
-//! Responses model (by default `gpt-6-luna`), which calls the same `act` tool as the realtime
+//! Responses model (by default `gpt-6.3-astra`), which calls the same `act` tool as the realtime
 //! engine. Its results come back with a picture of the screen in the function output.
 //!
 //! The app around the engine thinks in replies that start and end and in finished sentences
@@ -33,7 +33,7 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 const ENDPOINT: &str = "wss://api.openai.com/v1/live/sessions";
 
 /// The Responses model that does the work on the screen, unless another is chosen.
-pub const DEFAULT_BACKEND_MODEL: &str = "gpt-6-luna";
+pub const DEFAULT_BACKEND_MODEL: &str = "gpt-6.3-astra";
 
 /// How long the person must be quiet before what they said counts as one finished sentence.
 const SENTENCE_GAP: Duration = Duration::from_millis(900);
@@ -681,7 +681,7 @@ mod tests {
     }
 
     fn started() -> (LiveSession, Instant) {
-        let mut session = LiveSession::new(settings(Language::Italian), "gpt-6-luna");
+        let mut session = LiveSession::new(settings(Language::Italian), DEFAULT_BACKEND_MODEL);
         let now = Instant::now();
         let (_, events) = session.incoming(r#"{"type":"session.started","session":{"id":"live_1"}}"#, now);
         assert_eq!(events, vec![EngineEvent::Ready]);
@@ -700,14 +700,14 @@ mod tests {
 
     #[test]
     fn the_start_message_sets_voice_format_and_the_backend_tool() {
-        let start = session_start("gpt-live-1.2", &settings(Language::Italian), "gpt-6-luna");
+        let start = session_start("gpt-live-1.2", &settings(Language::Italian), DEFAULT_BACKEND_MODEL);
         assert_eq!(start["type"], "session.start");
         assert_eq!(start["session"]["model"], "gpt-live-1.2");
         assert_eq!(start["session"]["audio"]["output"]["voice"], "alloy");
         assert_eq!(start["session"]["audio"]["format"]["rate"], 24_000);
         let delegation = &start["session"]["delegation"];
         assert_eq!(delegation["type"], "responses");
-        assert_eq!(delegation["responses"]["model"], "gpt-6-luna");
+        assert_eq!(delegation["responses"]["model"], DEFAULT_BACKEND_MODEL);
         assert_eq!(delegation["responses"]["tools"][0]["name"], TOOL_NAME);
         let backend = delegation["responses"]["instructions"].as_str().expect("instructions");
         assert!(backend.starts_with("COMMANDS"));
@@ -741,7 +741,7 @@ mod tests {
         let done = json!({"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":1000,"output_tokens":10}}});
         let (_, events) = session.incoming(&backend(&done), now);
         assert!(
-            matches!(&events[..], [EngineEvent::Usage { model: Some(model), .. }] if model == "gpt-6-luna")
+            matches!(&events[..], [EngineEvent::Usage { model: Some(model), .. }] if model == DEFAULT_BACKEND_MODEL)
         );
         assert!(session.is_busy(now), "a result is still owed");
         let messages = session.outgoing(EngineInput::CallResult {

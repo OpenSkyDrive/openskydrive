@@ -201,7 +201,7 @@ struct StartOptions {
     /// The vision model that `find` asks for exact positions of things the voice model
     /// cannot aim at by itself. It must accept a reasoning effort. An empty name turns
     /// `find` off.
-    #[arg(long, default_value = "gpt-6-luna")]
+    #[arg(long, default_value = "gpt-6.3-astra")]
     locator_model: String,
     /// Do not show the assistant's cursor, the wing that moves where it acts and shows whether
     /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
