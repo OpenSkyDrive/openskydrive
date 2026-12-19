@@ -130,6 +130,8 @@ struct Shared {
     is_paused: AtomicBool,
     /// Counts the times GPT-Live heard the person say words, so a `watch` can stop for them.
     words_heard: AtomicU64,
+    /// A GPT-Live session over WebRTC is running: the screen goes to it as live video.
+    is_video_live: AtomicBool,
     /// Whether the person wants the assistant's cursor, from `--no-cursor` and the menu. It
     /// is hidden anyway while listening is paused.
     is_cursor_wanted: AtomicBool,
@@ -231,13 +233,18 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let voice = options.voice.clone().unwrap_or_else(|| crate::preferences::voice(language));
     let is_live = osd_engine::gpt_live::is_live_model(&options.model);
     let backend_model = options.backend_model.clone().unwrap_or_else(crate::preferences::backend_model);
+    let live_video = options.live_video || crate::preferences::live_video();
     session_log::record(
         "start",
         &format!(
             "version {} model {}{} language {} voice {voice} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
             options.model,
-            if is_live { format!(" backend {backend_model}") } else { String::new() },
+            if is_live {
+                format!(" backend {backend_model} video {}", if live_video { "on (WebRTC)" } else { "off" })
+            } else {
+                String::new()
+            },
             language.name(),
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
@@ -279,6 +286,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_asleep: AtomicBool::new(false),
         is_paused: AtomicBool::new(false),
         words_heard: AtomicU64::new(0),
+        is_video_live: AtomicBool::new(false),
         is_cursor_wanted: AtomicBool::new(!options.no_cursor),
         inputs,
         turn: AtomicU64::new(0),
@@ -314,8 +322,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     });
     // The language and voice chosen last, read again before each renewed session so a choice
     // made in the menu outlives the connection it was made in.
-    let spoken =
-        Arc::new(Mutex::new(Spoken { language, voice: voice.clone(), backend_model: backend_model.clone() }));
+    let spoken = Arc::new(Mutex::new(Spoken {
+        language,
+        voice: voice.clone(),
+        backend_model: backend_model.clone(),
+        live_video,
+    }));
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
@@ -367,6 +379,9 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         let _ = listener_slot.set(listener);
     }
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
+    if is_live {
+        spawn_live_video(options.picture_width, Arc::clone(&shared), Arc::clone(&is_ready));
+    }
     let menu_executor = Arc::clone(&executor);
     let menu_shared = Arc::clone(&shared);
     let conductor = Conductor {
@@ -464,6 +479,23 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                     }
                     voice.clone_into(&mut spoken.voice);
                     // The voice cannot change during a session, so a new one starts.
+                    shared.send(EngineInput::Renew);
+                }
+            }),
+            live_video: is_live.then(|| std::cell::Cell::new(live_video)),
+            on_live_video: Box::new({
+                let (spoken, shared) = (Arc::clone(&spoken), Arc::clone(&menu_shared));
+                move |is_on| {
+                    let mut spoken = lock_spoken(&spoken);
+                    if spoken.live_video == is_on {
+                        return;
+                    }
+                    session_log::record("live video", if is_on { "on" } else { "off" });
+                    if let Err(error) = crate::preferences::save_live_video(is_on) {
+                        tracing::warn!(%error, "could not remember the live video");
+                    }
+                    spoken.live_video = is_on;
+                    // The transport cannot change within a session; a new one starts with it.
                     shared.send(EngineInput::Renew);
                 }
             }),
@@ -704,6 +736,49 @@ fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
     )
 }
 
+/// How often a picture goes to a GPT-Live session over WebRTC as live video.
+const VIDEO_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Sends the screen as live video while a GPT-Live session over WebRTC runs: a picture every
+/// [`VIDEO_INTERVAL`]. Nothing is captured while the session is not ready, listening is
+/// paused or asleep, or a protected app is in front, as for the pictures of the worker.
+fn spawn_live_video(picture_width: u32, shared: Arc<Shared>, is_ready: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut capturer: Option<ScreenCapturer> = None;
+        loop {
+            std::thread::sleep(VIDEO_INTERVAL);
+            if IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return;
+            }
+            if !shared.is_video_live.load(Ordering::SeqCst)
+                || !is_ready.load(Ordering::SeqCst)
+                || shared.is_quiet()
+                || protected_frontmost_app().is_some()
+            {
+                continue;
+            }
+            if capturer.is_none() {
+                match ScreenCapturer::new(picture_width, batch::is_hidden_from_pictures) {
+                    Ok(created) => capturer = Some(created),
+                    Err(error) => {
+                        tracing::error!(%error, "screen capture for the live video is unavailable");
+                        continue;
+                    }
+                }
+            }
+            let Some(capturer) = capturer.as_ref() else { continue };
+            match capturer.capture_pixels() {
+                Ok(pixels) => shared.send(EngineInput::VideoFrame {
+                    rgbx: pixels.rgbx,
+                    width: pixels.width,
+                    height: pixels.height,
+                }),
+                Err(error) => tracing::warn!(%error, "no picture for the live video"),
+            }
+        }
+    });
+}
+
 /// Asks the worker at regular intervals to check whether the screen changed. One check at
 /// most waits in the queue, so a busy worker is never flooded.
 fn spawn_screen_watch(
@@ -771,13 +846,19 @@ fn spawn_network(
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
             let mut config = config.clone();
-            {
+            let live_video = {
                 let spoken = lock_spoken(&spoken);
                 config.settings.language = spoken.language;
                 config.settings.voice.clone_from(&spoken.voice);
                 config.backend_model.clone_from(&spoken.backend_model);
-            }
-            let result = if osd_engine::gpt_live::is_live_model(&config.model) {
+                spoken.live_video
+            };
+            let is_live = osd_engine::gpt_live::is_live_model(&config.model);
+            // The video thread sends pictures only while a session over WebRTC runs.
+            shared.is_video_live.store(is_live && live_video, Ordering::SeqCst);
+            let result = if is_live && live_video {
+                runtime.block_on(osd_engine::live_webrtc::run_session(config, &mut inputs, &mut on_event))
+            } else if is_live {
                 runtime.block_on(osd_engine::gpt_live::run_session(config, &mut inputs, &mut on_event))
             } else {
                 runtime.block_on(osd_engine::realtime::run_session(config, &mut inputs, &mut on_event))
@@ -791,7 +872,9 @@ fn spawn_network(
                     stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
-                Ok(SessionEnd::Renewed) => "the voice or the backend model changed".to_owned(),
+                Ok(SessionEnd::Renewed) => {
+                    "the voice, the backend model or the live video changed".to_owned()
+                }
                 Ok(SessionEnd::Paused) => "listening was paused".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 // A service message can quote part of a refused key.
@@ -1265,6 +1348,8 @@ struct Spoken {
     language: osd_engine::Language,
     voice: String,
     backend_model: String,
+    /// GPT-Live sees the screen as live video, over WebRTC.
+    live_video: bool,
 }
 
 /// Locks the choice of language and voice. Each change is complete when made, so a panic

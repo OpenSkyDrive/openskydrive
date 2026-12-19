@@ -252,6 +252,13 @@ GPT-Live is billed by the minute for as long as a session is open, silence inclu
 closes the session, and listening pauses by itself after `--idle-minutes` (5 by default)
 without conversation. Escape twice listens again, with the recent conversation carried over.
 
+**Live Video (WebRTC)** in the menu bar (or `--live-video`) lets GPT-Live see the screen.
+The session then runs over WebRTC, with the screen sent as video two frames a second, and
+a sideband WebSocket on the same session carries the events and the screenshots. GPT-Live
+answers questions about the screen and follows videos itself; clicking and typing still go
+to the backend, which works on sharp screenshots. It costs $0.07 a minute instead of
+$0.05. Off, nothing changes.
+
 Ask it to watch something that moves, such as a video ("guarda il video e dimmi cosa
 succede"): the backend takes a picture every 2 seconds with `watch`, and every 6 seconds
 the voice says what changed (`say`). Speaking, or Escape twice, stops it.

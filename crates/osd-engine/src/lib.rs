@@ -10,6 +10,7 @@ pub mod instructions;
 pub mod key_check;
 pub mod language;
 pub mod line_stream;
+pub mod live_webrtc;
 pub mod locate;
 pub mod protocol;
 pub mod realtime;
@@ -47,6 +48,16 @@ pub enum EngineInput {
         /// Whether the model should reply now. False when the person interrupted and is
         /// already speaking, so their words decide what happens next.
         should_reply: bool,
+    },
+    /// A picture of the screen for the live video, as rows of red, green, blue and one unused
+    /// byte per pixel. Only a session over WebRTC uses it.
+    VideoFrame {
+        /// The pixels, `width * 4` bytes per row.
+        rgbx: Vec<u8>,
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
     },
     /// A short update for the voice model to say aloud while the work goes on (`say`).
     Commentary(String),

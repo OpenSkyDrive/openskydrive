@@ -156,6 +156,11 @@ struct StartOptions {
     /// after this many minutes without conversation. 0 never pauses.
     #[arg(long, default_value_t = 5.0, value_parser = parse_seconds)]
     idle_minutes: f64,
+    /// With a GPT-Live model: connect over WebRTC and share the screen as live video, so the
+    /// voice model sees it ($0.07 a minute instead of $0.05). Without it, the choice last made
+    /// in the menu bar (Live Video) is used, else off.
+    #[arg(long)]
+    live_video: bool,
     /// With a GPT-Live model: the Responses model that works on the screen for it, such as
     /// `gpt-6.3-astra` or `gpt-6-luna`. Without it, the one last chosen in the menu bar is
     /// used, else `gpt-6.3-astra`. It can be changed from the menu bar.

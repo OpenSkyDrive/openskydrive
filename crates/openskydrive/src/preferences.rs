@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 const LANGUAGE_FILE: &str = "language";
 const BACKEND_MODEL_FILE: &str = "backend-model";
+const LIVE_VIDEO_FILE: &str = "live-video";
 
 /// The file that holds the voice chosen for `language`.
 fn voice_file(language: Language) -> String {
@@ -67,6 +68,24 @@ pub fn save_voice(language: Language, voice: &str) -> std::io::Result<()> {
     let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
     std::fs::create_dir_all(&directory)?;
     std::fs::write(directory.join(voice_file(language)), voice)
+}
+
+/// Whether GPT-Live sees the screen as live video over WebRTC: as last chosen in the menu,
+/// else off.
+pub fn live_video() -> bool {
+    directory()
+        .and_then(|directory| std::fs::read_to_string(directory.join(LIVE_VIDEO_FILE)).ok())
+        .is_some_and(|text| text.trim() == "on")
+}
+
+/// Remembers whether GPT-Live sees the screen as live video.
+///
+/// # Errors
+/// Returns an error when the folder or the file cannot be written.
+pub fn save_live_video(is_on: bool) -> std::io::Result<()> {
+    let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(directory.join(LIVE_VIDEO_FILE), if is_on { "on" } else { "off" })
 }
 
 /// The GPT-Live backend model: the one last chosen in the menu, else the default.

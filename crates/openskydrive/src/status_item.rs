@@ -67,6 +67,11 @@ pub struct Actions {
     pub current_voice: Box<dyn Fn() -> String>,
     /// Switches the current language to another voice.
     pub on_voice: Box<dyn Fn(&str)>,
+    /// Whether GPT-Live sees the screen as live video; `None` without GPT-Live, which leaves
+    /// the line out. The menu item's tick follows it.
+    pub live_video: Option<Cell<bool>>,
+    /// Turns the live video on or off.
+    pub on_live_video: Box<dyn Fn(bool)>,
     /// The backend models to offer, as model and menu name; empty without GPT-Live, which
     /// leaves the submenu out.
     pub backend_models: Vec<(&'static str, &'static str)>,
@@ -112,6 +117,18 @@ define_class!(
                 item.setState(tick(is_shown));
             }
             (actions.on_cursor_shown)(is_shown);
+        }
+
+        #[unsafe(method(toggleLiveVideo:))]
+        fn toggle_live_video(&self, sender: Option<&AnyObject>) {
+            let actions = self.ivars();
+            let Some(live_video) = &actions.live_video else { return };
+            let is_on = !live_video.get();
+            live_video.set(is_on);
+            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
+                item.setState(tick(is_on));
+            }
+            (actions.on_live_video)(is_on);
         }
 
         #[unsafe(method(chooseLanguage:))]
@@ -281,6 +298,11 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let voice = menu_item(mtm, ns_string!("Voice"), None, &target);
     voice.setSubmenu(Some(&voices));
     menu.addItem(&voice);
+    if let Some(live_video) = &target.ivars().live_video {
+        let item = menu_item(mtm, ns_string!("Live Video (WebRTC)"), Some(sel!(toggleLiveVideo:)), &target);
+        item.setState(tick(live_video.get()));
+        menu.addItem(&item);
+    }
     if !target.ivars().backend_models.is_empty() {
         let backends = NSMenu::new(mtm);
         backends.setAutoenablesItems(false);

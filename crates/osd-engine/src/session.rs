@@ -137,7 +137,10 @@ impl Session {
             }
             // The connection itself handles this; there is nothing to send.
             // The realtime model speaks for itself; `say` is refused before it gets here.
-            EngineInput::Renew | EngineInput::Suspend | EngineInput::Commentary(_) => Vec::new(),
+            EngineInput::Renew
+            | EngineInput::Suspend
+            | EngineInput::Commentary(_)
+            | EngineInput::VideoFrame { .. } => Vec::new(),
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;

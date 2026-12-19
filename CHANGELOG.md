@@ -10,6 +10,14 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Live Video (WebRTC):** a menu bar switch, off by default (`--live-video` at start). On,
+  GPT-Live sessions run over WebRTC: the microphone goes as Opus, the screen as H.264
+  video two frames a second, and the voice comes back as Opus, while a sideband WebSocket
+  attached to the same session carries every event and command, pictures included. The
+  voice model then sees the screen: it answers questions about it and follows videos
+  itself, and still hands everything that needs the mouse or keyboard to the backend,
+  which keeps its sharp screenshots. It costs $0.07 a minute instead of $0.05, and each
+  new session bills 15 seconds while it starts. Off, everything works as before.
 - **Watching with spoken updates:** `watch SECONDS` (1 to 20) takes a picture every 2
   seconds and returns them all with the result, oldest first, for a video or anything that
   moves; it stops early when the person speaks, pauses or interrupts. With GPT-Live the
