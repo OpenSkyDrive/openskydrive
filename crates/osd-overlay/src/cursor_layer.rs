@@ -122,30 +122,21 @@ impl CursorLayer {
         // Turning and tapping happen around the tip, so the hot spot never moves.
         wing.setAnchorPoint(CGPoint::new(1.0, 1.0));
         wing.setPosition(tip);
-        let (long, short) = cursor::wing_facets();
-        // A dark rim round the outside, under the facets' white edge: white then dark keeps
-        // the wing readable on light and dark pages alike.
-        wing.addSublayer(&rim(&cursor::wing_outline(), bounds));
-        // The facets are drawn sharp and cut out by the rounded outline, so the whole wing
-        // has one round tip. Rounded each on its own, the facets, much narrower than the
-        // outline at the tip, could only round a little and stuck out past the rim's curve,
-        // which made the tip look cut off.
-        let body = CALayer::new();
-        body.setFrame(bounds);
-        body.addSublayer(&facet(&long, [0.0; 3], bounds, LONG_FACET));
-        body.addSublayer(&facet(&short, [0.0; 3], bounds, SHORT_FACET));
-        let silhouette = CAShapeLayer::new();
-        silhouette.setFrame(bounds);
-        silhouette.setPath(Some(&rounded_path(&cursor::wing_outline(), &OUTLINE_RADII)));
-        silhouette.setFillColor(Some(&color(BLACK, 1.0)));
-        // SAFETY: the mask is a fresh layer owned by nothing else, used by this layer only.
-        unsafe { body.setMask(Some(&silhouette)) };
-        wing.addSublayer(&body);
-        // A soft dark edge keeps the wing readable on white pages and bright pictures.
-        wing.setShadowColor(Some(&color(BLACK, 1.0)));
-        wing.setShadowOpacity(0.4);
-        wing.setShadowRadius(3.5);
-        wing.setShadowOffset(CGSize::new(0.0, -1.0));
+        // One soft pointer: a dark rounded triangle with a slightly hollow back edge, in a
+        // blue glow that keeps it readable on light and dark pages alike.
+        let pointer = CAShapeLayer::new();
+        pointer.setFrame(bounds);
+        pointer.setPath(Some(&rounded_path(&POINTER, &POINTER_RADII)));
+        pointer.setFillColor(Some(&color(POINTER_FILL, 1.0)));
+        pointer.setStrokeColor(Some(&color(GLOW, 0.9)));
+        pointer.setLineWidth(1.2);
+        // SAFETY: a constant string exported by QuartzCore.
+        unsafe { pointer.setLineJoin(kCALineJoinRound) };
+        wing.addSublayer(&pointer);
+        wing.setShadowColor(Some(&color(GLOW, 1.0)));
+        wing.setShadowOpacity(0.85);
+        wing.setShadowRadius(6.0);
+        wing.setShadowOffset(CGSize::new(0.0, 0.0));
         let around_tip = || {
             let layer = CALayer::new();
             layer.setBounds(bounds);
@@ -531,9 +522,6 @@ impl CursorLayer {
 const LONG_FACET: (u8, u8, u8) = (47, 123, 255);
 const SHORT_FACET: (u8, u8, u8) = (185, 217, 255);
 const WHITE: (u8, u8, u8) = (255, 255, 255);
-const BLACK: (u8, u8, u8) = (0, 0, 0);
-/// A deep navy for the rim: darker than the long facet, softer than black.
-const DEEP_RIM: (u8, u8, u8) = (10, 24, 64);
 
 fn color((red, green, blue): (u8, u8, u8), alpha: CGFloat) -> CFRetained<CGColor> {
     let channel = |value: u8| CGFloat::from(value) / 255.0;
@@ -548,14 +536,17 @@ fn without_actions(change: impl FnOnce()) {
     CATransaction::commit();
 }
 
-/// How round the wing's corners are, in points, before [`fitting_radius`] limits them to
-/// what each corner allows. The tip is clearly rounded, so it looks soft rather than cut off
-/// while it still points where the assistant acts; the far ends are rounder still.
-const TIP_RADIUS: CGFloat = 5.0;
-const END_RADIUS: CGFloat = 6.5;
-const NOTCH_RADIUS: CGFloat = 3.0;
-/// The radii round the outline: the tip, the long end, the notch and the short end.
-const OUTLINE_RADII: [CGFloat; 4] = [TIP_RADIUS, END_RADIUS, NOTCH_RADIUS, END_RADIUS];
+/// The pointer's corners in the wing's unit box (y up): the tip at the top right, where the
+/// assistant acts, the far left corner, a slight hollow in the back edge, and the bottom
+/// corner. Drawn after a reference the person chose: a compact rounded triangle.
+const POINTER: [cursor::WingPoint; 4] =
+    [(1.0, WING_ASPECT), (0.0, WING_ASPECT - 0.13), (0.33, 0.33), (0.53, 0.0)];
+/// How round each corner is, in points, before [`fitting_radius`] limits it to what the
+/// corner allows: the tip enough to look soft, the others rounder, the hollow gentle.
+const POINTER_RADII: [CGFloat; 4] = [1.5, 7.0, 12.0, 7.0];
+/// The pointer's dark blue body and the blue of its glow and edge.
+const POINTER_FILL: (u8, u8, u8) = (14, 30, 86);
+const GLOW: (u8, u8, u8) = (72, 160, 255);
 
 /// A closed path through `corners` (in the unit box) with each corner rounded by its radius.
 /// The arcs stay inside the corners, so the shape keeps its size and its tip its direction.
@@ -612,39 +603,6 @@ fn fitting_radius(
     let half_tangent = (cosine.acos() / 2.0).tan();
     let reach = length_a.min(length_b) / 2.0;
     wanted.min(reach * half_tangent).max(0.0)
-}
-
-/// One facet of the wing, from corners in the unit box, with rounded corners.
-fn facet(
-    corners: &[cursor::WingPoint; 3],
-    radii: [CGFloat; 3],
-    bounds: CGRect,
-    fill: (u8, u8, u8),
-) -> Retained<CAShapeLayer> {
-    let path = rounded_path(corners, &radii);
-    let layer = CAShapeLayer::new();
-    layer.setFrame(bounds);
-    layer.setPath(Some(&path));
-    layer.setFillColor(Some(&color(fill, 1.0)));
-    layer.setStrokeColor(Some(&color(WHITE, 0.9)));
-    layer.setLineWidth(0.75);
-    // SAFETY: a constant string exported by QuartzCore.
-    unsafe { layer.setLineJoin(kCALineJoinRound) };
-    layer
-}
-
-/// A dark line round the wing's outer edge, half of it hidden under the facets.
-fn rim(corners: &[cursor::WingPoint; 4], bounds: CGRect) -> Retained<CAShapeLayer> {
-    let path = rounded_path(corners, &OUTLINE_RADII);
-    let layer = CAShapeLayer::new();
-    layer.setFrame(bounds);
-    layer.setPath(Some(&path));
-    layer.setFillColor(None);
-    layer.setStrokeColor(Some(&color(DEEP_RIM, 0.75)));
-    layer.setLineWidth(2.4);
-    // SAFETY: a constant string exported by QuartzCore.
-    unsafe { layer.setLineJoin(kCALineJoinRound) };
-    layer
 }
 
 /// A circle outline of `radius` centred on `centre`, which turns and grows around its middle.

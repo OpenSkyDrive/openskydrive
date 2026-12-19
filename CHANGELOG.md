@@ -44,8 +44,9 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
-- **A softer cursor:** the wing's corners are rounded, the tip too, each as much as its
-  angle allows, with a softer shadow.
+- **A new cursor:** a compact dark blue pointer with rounded corners, a slightly hollow
+  back edge and a blue glow, in place of the two-facet wing; the tip stays slightly
+  pointed, at the same hot spot, and every motion and mood is unchanged.
 - **Reasoning effort in the menu:** Backend Model offers GPT-6.3 Astra and GPT-6 Luna with
   a slider below for the reasoning effort (low to max). Both apply at once, through
   `session.update`, without a new session; `--backend-model` takes `MODEL:EFFORT`.
