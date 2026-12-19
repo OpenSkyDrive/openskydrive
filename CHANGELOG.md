@@ -35,6 +35,12 @@ the version and date.
   measuring its cost (#85).
 
 ### Fixed
+- **Escape twice and the menu's Stop now pause listening.** Before, they stopped what the
+  assistant was saying and doing, but the microphone and the screen kept going to the
+  model, so the next sentence started a new turn at once. Now nothing from the microphone
+  or the screen leaves the Mac and the cursor hides until Escape twice or the menu's
+  Resume Listening line is used again; the menu's first line says whether it is listening
+  or paused. (#103)
 - **Audio:** a speaker that reports a rate of 0 no longer loses queued speech, the
   playback queue can no longer grow past its limit, and the audio clocks use exact integer
   math with no overflow (#53, #54, #66, #68, #76, thanks @GDemay).

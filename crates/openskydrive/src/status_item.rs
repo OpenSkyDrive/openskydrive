@@ -15,6 +15,19 @@ use std::sync::{Arc, OnceLock};
 
 /// Marks the menu line that tells of a newer version, so it can be found again.
 const UPDATE_ITEM_TAG: isize = 1;
+/// Marks the first menu line, which says whether the assistant is listening.
+const HEADER_ITEM_TAG: isize = 3;
+/// Marks the line that pauses or resumes listening.
+const PAUSE_ITEM_TAG: isize = 4;
+
+/// The first line of the menu and the pause line, for a listening or a paused assistant.
+fn pause_titles(is_paused: bool) -> (&'static str, &'static str) {
+    if is_paused {
+        ("OpenSkyDrive is paused", "Resume Listening (Esc Esc)")
+    } else {
+        ("OpenSkyDrive is listening", "Pause Listening (Esc Esc)")
+    }
+}
 
 /// The menu line for a newer version.
 pub fn update_title(version: &str) -> String {
@@ -27,7 +40,10 @@ pub struct Actions {
     pub is_cursor_shown: Cell<bool>,
     /// Shows or hides the assistant's cursor.
     pub on_cursor_shown: Box<dyn Fn(bool)>,
-    /// Stop what the assistant is saying and doing; the session goes on.
+    /// Whether listening is paused.
+    pub is_paused: Box<dyn Fn() -> bool>,
+    /// Listening: stop what the assistant is saying and doing, and pause listening.
+    /// Paused: listen again. The session goes on either way.
     pub on_stop: Box<dyn Fn()>,
     /// End the session and the app.
     pub on_quit: Box<dyn Fn()>,
@@ -81,7 +97,15 @@ define_class!(
     unsafe impl NSMenuDelegate for MenuTarget {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
-            let Some(version) = self.ivars().newer_version.get() else { return };
+            let actions = self.ivars();
+            let (header, pause) = pause_titles((actions.is_paused)());
+            if let Some(item) = menu.itemWithTag(HEADER_ITEM_TAG) {
+                item.setTitle(&NSString::from_str(header));
+            }
+            if let Some(item) = menu.itemWithTag(PAUSE_ITEM_TAG) {
+                item.setTitle(&NSString::from_str(pause));
+            }
+            let Some(version) = actions.newer_version.get() else { return };
             if let Some(item) = menu.itemWithTag(UPDATE_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(&update_title(version)));
                 item.setHidden(false);
@@ -121,11 +145,15 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     }
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    let header = menu_item(mtm, ns_string!("OpenSkyDrive is listening"), None, &target);
+    let (header_title, pause_title) = pause_titles((target.ivars().is_paused)());
+    let header = menu_item(mtm, &NSString::from_str(header_title), None, &target);
+    header.setTag(HEADER_ITEM_TAG);
     header.setEnabled(false);
     menu.addItem(&header);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&menu_item(mtm, ns_string!("Stop (Esc Esc)"), Some(sel!(stop:)), &target));
+    let pause = menu_item(mtm, &NSString::from_str(pause_title), Some(sel!(stop:)), &target);
+    pause.setTag(PAUSE_ITEM_TAG);
+    menu.addItem(&pause);
     let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
     cursor.setState(tick(target.ivars().is_cursor_shown.get()));
     menu.addItem(&cursor);
@@ -169,7 +197,13 @@ fn menu_item(
 
 #[cfg(test)]
 mod tests {
-    use super::update_title;
+    use super::{pause_titles, update_title};
+
+    #[test]
+    fn the_pause_line_says_what_it_will_do() {
+        assert_eq!(pause_titles(false), ("OpenSkyDrive is listening", "Pause Listening (Esc Esc)"));
+        assert_eq!(pause_titles(true), ("OpenSkyDrive is paused", "Resume Listening (Esc Esc)"));
+    }
 
     #[test]
     fn the_update_line_names_the_version() {
