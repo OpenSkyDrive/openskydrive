@@ -88,6 +88,26 @@ pub fn save_live_video(is_on: bool) -> std::io::Result<()> {
     std::fs::write(directory.join(LIVE_VIDEO_FILE), if is_on { "on" } else { "off" })
 }
 
+/// A setting saved as one word, `name` its file: the saved word when it is one of
+/// `allowed`, else `default`.
+pub fn choice(name: &str, allowed: &[&str], default: &str) -> String {
+    directory()
+        .and_then(|directory| std::fs::read_to_string(directory.join(name)).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|word| allowed.contains(&word.as_str()))
+        .unwrap_or_else(|| default.to_owned())
+}
+
+/// Remembers a setting saved as one word.
+///
+/// # Errors
+/// Returns an error when the folder or the file cannot be written.
+pub fn save_choice(name: &str, word: &str) -> std::io::Result<()> {
+    let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(directory.join(name), word)
+}
+
 /// The GPT-Live backend, as `MODEL:EFFORT`: the one last chosen in the menu, else the
 /// default. A model saved without an effort, by an earlier version, gets the default effort.
 pub fn backend_model() -> String {

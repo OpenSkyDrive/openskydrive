@@ -30,6 +30,23 @@ const FIRST_VOICE_TAG: isize = 200;
 /// The tag of the first backend model in the Backend Model submenu; the others follow in the
 /// order of [`Actions::backend_models`].
 const FIRST_BACKEND_TAG: isize = 300;
+/// Tags of the options of the [`Choice`] submenus: the submenu's position times
+/// [`CHOICE_STRIDE`], plus the option's position, past this base.
+const FIRST_CHOICE_TAG: isize = 1000;
+const CHOICE_STRIDE: isize = 100;
+
+/// A setting chosen from a submenu of options, one of them ticked.
+pub struct Choice {
+    /// The submenu's name.
+    pub title: &'static str,
+    /// The options, as value and name.
+    pub options: Vec<(&'static str, &'static str)>,
+    /// The value chosen now.
+    pub current: Box<dyn Fn() -> String>,
+    /// Chooses a value.
+    pub on_choose: Box<dyn Fn(&str)>,
+}
+
 /// Marks the menu line that shows the cost so far.
 const COST_ITEM_TAG: isize = 2;
 /// Marks the first menu line, which says whether the assistant is listening.
@@ -75,6 +92,8 @@ pub struct Actions {
     pub live_video: Option<Cell<bool>>,
     /// Turns the live video on or off.
     pub on_live_video: Box<dyn Fn(bool)>,
+    /// Settings chosen from submenus, under Live Video.
+    pub choices: Vec<Choice>,
     /// The backend models to offer, as model and menu name; empty without GPT-Live, which
     /// leaves the submenu out.
     pub backend_models: Vec<(&'static str, &'static str)>,
@@ -120,6 +139,23 @@ define_class!(
                 item.setState(tick(is_shown));
             }
             (actions.on_cursor_shown)(is_shown);
+        }
+
+        #[unsafe(method(chooseOption:))]
+        fn choose_option(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let offset = item.tag() - FIRST_CHOICE_TAG;
+            let (Ok(which), Ok(option)) = (usize::try_from(offset / CHOICE_STRIDE), usize::try_from(offset % CHOICE_STRIDE))
+            else {
+                return;
+            };
+            let Some(choice) = self.ivars().choices.get(which) else { return };
+            let Some(&(value, _)) = choice.options.get(option) else { return };
+            // SAFETY: as for the language: the submenu outlives its items' actions.
+            if let Some(menu) = unsafe { item.menu() } {
+                tick_choice(&menu, which, choice, value);
+            }
+            (choice.on_choose)(value);
         }
 
         #[unsafe(method(toggleLiveVideo:))]
@@ -338,6 +374,19 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
         item.setState(tick(live_video.get()));
         menu.addItem(&item);
     }
+    for (which, choice) in target.ivars().choices.iter().enumerate() {
+        let submenu = NSMenu::new(mtm);
+        submenu.setAutoenablesItems(false);
+        for (index, (_, name)) in choice.options.iter().enumerate() {
+            let option = menu_item(mtm, &NSString::from_str(name), Some(sel!(chooseOption:)), &target);
+            option.setTag(choice_tag(which, index));
+            submenu.addItem(&option);
+        }
+        tick_choice(&submenu, which, choice, &(choice.current)());
+        let item = menu_item(mtm, &NSString::from_str(choice.title), None, &target);
+        item.setSubmenu(Some(&submenu));
+        menu.addItem(&item);
+    }
     if !target.ivars().backend_models.is_empty() {
         let backends = NSMenu::new(mtm);
         backends.setAutoenablesItems(false);
@@ -433,6 +482,22 @@ fn effort_view(mtm: MainThreadMarker, target: &MenuTarget, current: &str) -> Ret
     slider.setFrame(frame(18.0, 6.0, width - 36.0, 24.0));
     view.addSubview(&slider);
     view
+}
+
+/// The tag of option `index` of the submenu of choice `which`.
+fn choice_tag(which: usize, index: usize) -> isize {
+    FIRST_CHOICE_TAG
+        + isize::try_from(which).unwrap_or(0) * CHOICE_STRIDE
+        + isize::try_from(index).unwrap_or(0)
+}
+
+/// Ticks `value` in the submenu of choice `which` and clears the others.
+fn tick_choice(menu: &NSMenu, which: usize, choice: &Choice, value: &str) {
+    for (index, (option, _)) in choice.options.iter().enumerate() {
+        if let Some(item) = menu.itemWithTag(choice_tag(which, index)) {
+            item.setState(tick(*option == value));
+        }
+    }
 }
 
 /// The position in the backend list of the menu item with `tag`.

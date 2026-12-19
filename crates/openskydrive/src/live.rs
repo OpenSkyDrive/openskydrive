@@ -132,6 +132,8 @@ struct Shared {
     words_heard: AtomicU64,
     /// A GPT-Live session over WebRTC is running: the screen goes to it as live video.
     is_video_live: AtomicBool,
+    /// Milliseconds between two pictures of the live video.
+    video_interval_ms: AtomicU64,
     /// Whether the person wants the assistant's cursor, from `--no-cursor` and the menu. It
     /// is hidden anyway while listening is paused.
     is_cursor_wanted: AtomicBool,
@@ -238,6 +240,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             format!("{model}:{effort}")
         });
     let live_video = options.live_video || crate::preferences::live_video();
+    let tuning = Tuning::load();
     session_log::record(
         "start",
         &format!(
@@ -245,7 +248,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             env!("CARGO_PKG_VERSION"),
             options.model,
             if is_live {
-                format!(" backend {backend_model} video {}", if live_video { "on (WebRTC)" } else { "off" })
+                format!(
+                    " backend {backend_model} video {} reactivity {} standby {}",
+                    if live_video { format!("on (WebRTC, {} fps)", tuning.fps) } else { "off".to_owned() },
+                    tuning.eagerness,
+                    tuning.standby
+                )
             } else {
                 String::new()
             },
@@ -291,6 +299,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_paused: AtomicBool::new(false),
         words_heard: AtomicU64::new(0),
         is_video_live: AtomicBool::new(false),
+        video_interval_ms: AtomicU64::new(video_interval(&tuning.fps).as_millis() as u64),
         is_cursor_wanted: AtomicBool::new(!options.no_cursor),
         inputs,
         turn: AtomicU64::new(0),
@@ -331,6 +340,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         voice: voice.clone(),
         backend_model: backend_model.clone(),
         live_video,
+        eagerness: tuning.eagerness.clone(),
+        standby: tuning.standby.clone(),
     }));
     let config = RealtimeConfig {
         api_key,
@@ -341,6 +352,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             language,
         },
         backend_model,
+        speech_eagerness: String::new(),
+        standby_seconds: None,
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
     };
@@ -487,6 +500,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             live_video: is_live.then(|| std::cell::Cell::new(live_video)),
+            choices: if is_live { live_choices(&menu_shared, &spoken, &tuning) } else { Vec::new() },
             on_live_video: Box::new({
                 let (spoken, shared) = (Arc::clone(&spoken), Arc::clone(&menu_shared));
                 move |is_on| {
@@ -740,17 +754,14 @@ fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
     )
 }
 
-/// How often a picture goes to a GPT-Live session over WebRTC as live video.
-const VIDEO_INTERVAL: Duration = Duration::from_millis(500);
-
 /// Sends the screen as live video while a GPT-Live session over WebRTC runs: a picture every
-/// [`VIDEO_INTERVAL`]. Nothing is captured while the session is not ready, listening is
+/// interval set in the menu (Video Frame Rate). Nothing is captured while the session is not ready, listening is
 /// paused or asleep, or a protected app is in front, as for the pictures of the worker.
 fn spawn_live_video(picture_width: u32, shared: Arc<Shared>, is_ready: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let mut capturer: Option<ScreenCapturer> = None;
         loop {
-            std::thread::sleep(VIDEO_INTERVAL);
+            std::thread::sleep(Duration::from_millis(shared.video_interval_ms.load(Ordering::Relaxed)));
             if IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return;
             }
@@ -855,6 +866,8 @@ fn spawn_network(
                 config.settings.language = spoken.language;
                 config.settings.voice.clone_from(&spoken.voice);
                 config.backend_model.clone_from(&spoken.backend_model);
+                config.speech_eagerness.clone_from(&spoken.eagerness);
+                config.standby_seconds = spoken.standby.parse().ok();
                 spoken.live_video
             };
             let is_live = osd_engine::gpt_live::is_live_model(&config.model);
@@ -1346,6 +1359,74 @@ fn print_line(speaker: &str, text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
 }
 
+/// The Live settings in the menu: the video's frame rate, at once; the reactivity and the
+/// standby, which a session takes only when it starts, through a new session.
+fn live_choices(
+    shared: &Arc<Shared>,
+    spoken: &Arc<Mutex<Spoken>>,
+    tuning: &Tuning,
+) -> Vec<crate::status_item::Choice> {
+    use crate::status_item::Choice;
+    let fps = Arc::new(Mutex::new(tuning.fps.clone()));
+    let (fps_read, fps_shared) = (Arc::clone(&fps), Arc::clone(shared));
+    let (eager_read, eager_write) = (Arc::clone(spoken), (Arc::clone(spoken), Arc::clone(shared)));
+    let (standby_read, standby_write) = (Arc::clone(spoken), (Arc::clone(spoken), Arc::clone(shared)));
+    let save = |file: &'static str, value: &str| {
+        session_log::record(file, value);
+        if let Err(error) = crate::preferences::save_choice(file, value) {
+            tracing::warn!(%error, file, "could not remember a setting");
+        }
+    };
+    vec![
+        Choice {
+            title: "Video Frame Rate",
+            options: FPS_CHOICES.to_vec(),
+            current: Box::new(move || fps_read.lock().map(|fps| fps.clone()).unwrap_or_default()),
+            on_choose: Box::new(move |value| {
+                save(FPS_FILE, value);
+                if let Ok(mut fps) = fps.lock() {
+                    value.clone_into(&mut fps);
+                }
+                fps_shared
+                    .video_interval_ms
+                    .store(video_interval(value).as_millis() as u64, Ordering::Relaxed);
+            }),
+        },
+        Choice {
+            title: "Reactivity",
+            options: EAGERNESS_CHOICES.to_vec(),
+            current: Box::new(move || lock_spoken(&eager_read).eagerness.clone()),
+            on_choose: Box::new(move |value| {
+                let (spoken, shared) = &eager_write;
+                let mut spoken = lock_spoken(spoken);
+                if spoken.eagerness != value {
+                    save(EAGERNESS_FILE, value);
+                    value.clone_into(&mut spoken.eagerness);
+                    // Taken only at the start of a session.
+                    shared.send(EngineInput::Renew);
+                }
+            }),
+        },
+        Choice {
+            title: "Standby After Silence",
+            options: STANDBY_CHOICES.to_vec(),
+            current: Box::new(move || lock_spoken(&standby_read).standby.clone()),
+            on_choose: Box::new(move |value| {
+                let (spoken, shared) = &standby_write;
+                let mut spoken = lock_spoken(spoken);
+                if spoken.standby != value {
+                    save(STANDBY_FILE, value);
+                    value.clone_into(&mut spoken.standby);
+                    // Taken only at the start of a session, and only over WebRTC.
+                    if spoken.live_video {
+                        shared.send(EngineInput::Renew);
+                    }
+                }
+            }),
+        },
+    ]
+}
+
 /// The language and the voice the assistant speaks with, and with GPT-Live the backend model
 /// that works on the screen.
 struct Spoken {
@@ -1354,6 +1435,57 @@ struct Spoken {
     backend_model: String,
     /// GPT-Live sees the screen as live video, over WebRTC.
     live_video: bool,
+    /// How readily GPT-Live takes its turn: `low`, `medium` or `high`.
+    eagerness: String,
+    /// Seconds without words before a session over WebRTC goes on standby, or `off`.
+    standby: String,
+}
+
+/// The Live settings of the menu that are saved as one word: their files, values, menu
+/// names and defaults.
+struct Tuning {
+    fps: String,
+    eagerness: String,
+    standby: String,
+}
+
+const FPS_FILE: &str = "video-fps";
+const FPS_CHOICES: [(&str, &str); 3] =
+    [("2", "2 frames a second"), ("4", "4 frames a second"), ("6", "6 frames a second")];
+const EAGERNESS_FILE: &str = "reactivity";
+const EAGERNESS_CHOICES: [(&str, &str); 3] = [("low", "Low"), ("medium", "Medium"), ("high", "High")];
+const STANDBY_FILE: &str = "standby";
+const STANDBY_CHOICES: [(&str, &str); 4] =
+    [("off", "Off"), ("10", "After 10 s"), ("30", "After 30 s"), ("60", "After 60 s")];
+
+impl Tuning {
+    fn load() -> Self {
+        let read = |file: &str, choices: &[(&str, &str)], default: &str| {
+            let allowed: Vec<&str> = choices.iter().map(|(value, _)| *value).collect();
+            crate::preferences::choice(file, &allowed, default)
+        };
+        Self {
+            fps: read(FPS_FILE, &FPS_CHOICES, "4"),
+            eagerness: read(EAGERNESS_FILE, &EAGERNESS_CHOICES, "medium"),
+            standby: read(STANDBY_FILE, &STANDBY_CHOICES, "30"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    #[test]
+    fn the_frame_rate_gives_the_interval() {
+        assert_eq!(super::video_interval("2").as_millis(), 500);
+        assert_eq!(super::video_interval("4").as_millis(), 250);
+        assert_eq!(super::video_interval("6").as_millis(), 166);
+        assert_eq!(super::video_interval("x").as_millis(), 250);
+    }
+}
+
+/// The time between two video pictures at `fps` frames a second.
+fn video_interval(fps: &str) -> Duration {
+    Duration::from_millis(1000 / fps.parse::<u64>().unwrap_or(4).clamp(1, 10))
 }
 
 /// Locks the choice of language and voice. Each change is complete when made, so a panic

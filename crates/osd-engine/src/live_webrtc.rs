@@ -54,8 +54,8 @@ const OPUS_FRAME: usize = 960;
 /// How long gathering this Mac's network addresses may take before the offer goes out with
 /// what it has. Without a STUN server it takes a moment.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(3);
-/// Video bitrate: enough for sharp text in screen content at a couple of frames a second.
-const VIDEO_BITRATE: u32 = 1_500_000;
+/// Video bitrate: enough for sharp text in screen content at up to six frames a second.
+const VIDEO_BITRATE: u32 = 2_500_000;
 /// A full picture (a key frame) at least this often, so the service can always decode.
 const KEY_FRAME_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -243,7 +243,7 @@ impl Screen {
         let config = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
             .bitrate(BitRate::from_bps(VIDEO_BITRATE))
-            .max_frame_rate(FrameRate::from_hz(4.0))
+            .max_frame_rate(FrameRate::from_hz(6.0))
             .skip_frames(false);
         let encoder =
             Encoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(connection)?;
@@ -280,7 +280,15 @@ async fn create_session(
     offer: String,
 ) -> Result<(String, String), EngineError> {
     let body = json!({
-        "session": gpt_live::session_config(&config.model, &config.settings, backend_model, backend_effort, true),
+        "session": gpt_live::session_config_with(
+            &config.model,
+            &config.settings,
+            backend_model,
+            backend_effort,
+            true,
+            &config.speech_eagerness,
+            config.standby_seconds,
+        ),
         "transport": { "type": "webrtc", "sdp": offer },
     });
     let bearer = format!("Bearer {}", config.api_key.expose());

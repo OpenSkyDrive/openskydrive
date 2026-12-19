@@ -29,6 +29,8 @@ async fn main() {
         },
         backend_model: std::env::var("OSD_BACKEND_MODEL")
             .unwrap_or_else(|_| gpt_live::DEFAULT_BACKEND_MODEL.to_owned()),
+        speech_eagerness: String::new(),
+        standby_seconds: std::env::var("OSD_STANDBY").ok().and_then(|s| s.parse().ok()),
         max_session: None,
     };
     let (inputs, mut queue) = tokio::sync::mpsc::unbounded_channel();
@@ -39,6 +41,9 @@ async fn main() {
     let mut on_event = move |event: EngineEvent| {
         let at = started.elapsed().as_secs_f64();
         match event {
+            EngineEvent::Ready if std::env::var_os("OSD_STANDBY").is_some() => {
+                eprintln!("{at:5.1} ready (standby test: no typed questions)")
+            }
             EngineEvent::Ready => {
                 eprintln!("{at:5.1} ready");
                 let feeder = feeder.clone();
@@ -78,11 +83,36 @@ async fn main() {
         true
     };
     // The microphone (silence) and the video (the still picture, twice a second).
+    // `OSD_SPEECH_WAV` (24 kHz mono 16-bit WAV) is spoken into the microphone after 20 s,
+    // to try waking a session from standby (`OSD_STANDBY`).
+    let speech: Vec<i16> = std::env::var("OSD_SPEECH_WAV")
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| {
+            let start = bytes.windows(4).position(|window| window == b"data")? + 8;
+            Some(bytes[start..].chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect())
+        })
+        .unwrap_or_default();
     let microphone = inputs.clone();
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(Duration::from_millis(40));
-        while microphone.send(EngineInput::Audio(vec![0; 960])).is_ok() {
+        let mut spoken = 0;
+        loop {
             ticks.tick().await;
+            let chunk = if started.elapsed() >= Duration::from_secs(20) && spoken < speech.len() {
+                if spoken == 0 {
+                    eprintln!("{:5.1} speaking into the microphone", started.elapsed().as_secs_f64());
+                }
+                let end = (spoken + 960).min(speech.len());
+                let chunk = speech[spoken..end].to_vec();
+                spoken = end;
+                chunk
+            } else {
+                vec![0; 960]
+            };
+            if microphone.send(EngineInput::Audio(chunk)).is_err() {
+                break;
+            }
         }
     });
     let camera = inputs.clone();

@@ -44,6 +44,12 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
+- **Live settings in the menu bar** (with GPT-Live): Video Frame Rate (2, 4 or 6 pictures
+  a second, 4 by default, applied at once), Reactivity (`speech_eagerness`: low, medium or
+  high, medium by default) and Standby After Silence (off, 10, 30 or 60 s, 30 by default,
+  over WebRTC only: the session waits on standby at $0.02 a minute and wakes when the
+  person speaks). The last two start a new session, since the service takes them only at
+  the start. The video bitrate rises to 2.5 Mbit/s for the higher frame rates.
 - **A new cursor:** a compact dark blue pointer with rounded corners, a slightly hollow
   back edge and a blue glow, in place of the two-facet wing; the tip stays slightly
   pointed, at the same hot spot, and every motion and mood is unchanged.

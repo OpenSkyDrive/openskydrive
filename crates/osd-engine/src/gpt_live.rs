@@ -162,6 +162,20 @@ pub fn session_config(
     backend_effort: &str,
     over_webrtc: bool,
 ) -> Value {
+    session_config_with(model, settings, backend_model, backend_effort, over_webrtc, "medium", None)
+}
+
+/// [`session_config`] with how readily the voice model speaks (`speech_eagerness`: `low`,
+/// `medium` or `high`) and, over WebRTC, a standby after `standby_seconds` without words.
+pub fn session_config_with(
+    model: &str,
+    settings: &SessionSettings,
+    backend_model: &str,
+    backend_effort: &str,
+    over_webrtc: bool,
+    speech_eagerness: &str,
+    standby_seconds: Option<u32>,
+) -> Value {
     let audio = if over_webrtc {
         json!({ "output": { "voice": settings.voice } })
     } else {
@@ -171,7 +185,7 @@ pub fn session_config(
             "model": model,
             "instructions": voice_instructions(settings.language, over_webrtc),
             "audio": audio,
-            "speech_eagerness": "medium",
+            "speech_eagerness": if speech_eagerness.is_empty() { "medium" } else { speech_eagerness },
             "delegation": {
                 "type": "responses",
                 // Waiting the longest allowed before an automatic acknowledgement keeps the
@@ -187,6 +201,17 @@ pub fn session_config(
                 },
             },
     })
+    .as_object()
+    .cloned()
+    .map(|mut session| {
+        // Standby exists only for sessions created over WebRTC.
+        if let (true, Some(seconds)) = (over_webrtc, standby_seconds) {
+            session.insert("wake_policy".to_owned(), json!({ "type": "speech" }));
+            session.insert("idle_timeout_s".to_owned(), json!(seconds.clamp(5, 60)));
+        }
+        Value::Object(session)
+    })
+    .unwrap_or_default()
 }
 
 /// Text the voice model takes into account without being asked to speak; `null` delegation
@@ -693,7 +718,10 @@ pub async fn run_session(
     let (mut writer, mut reader) = socket.split();
 
     let mut session = LiveSession::new(config.settings.clone(), &backend_model);
-    let start = session_start(&config.model, &config.settings, &backend_model, &backend_effort);
+    let start = json!({
+        "type": "session.start",
+        "session": session_config_with(&config.model, &config.settings, &backend_model, &backend_effort, false, &config.speech_eagerness, None),
+    });
     let send = |message: Value| Message::Text(message.to_string().into());
     trace("->", "session.start");
     tokio::time::timeout(SEND_TIMEOUT, writer.send(send(start)))
@@ -852,6 +880,19 @@ mod tests {
         assert_eq!(split_backend("gpt-6-luna"), ("gpt-6-luna", "low"));
         assert_eq!(split_backend("gpt-6-luna:"), ("gpt-6-luna", "low"));
         assert_eq!(split_backend(" gpt-6.3-astra:medium "), ("gpt-6.3-astra", "medium"));
+    }
+
+    #[test]
+    fn reactivity_and_standby_go_in_the_settings_and_standby_only_over_webrtc() {
+        let settings = settings(Language::Italian);
+        let webrtc =
+            session_config_with("gpt-live-1.2", &settings, "gpt-6-luna", "low", true, "high", Some(90));
+        assert_eq!(webrtc["speech_eagerness"], "high");
+        assert_eq!(webrtc["wake_policy"]["type"], "speech");
+        assert_eq!(webrtc["idle_timeout_s"], 60, "clamped to the service's range");
+        let socket = session_config_with("gpt-live-1.2", &settings, "gpt-6-luna", "low", false, "", Some(30));
+        assert_eq!(socket["speech_eagerness"], "medium");
+        assert!(socket.get("wake_policy").is_none() && socket.get("idle_timeout_s").is_none());
     }
 
     #[test]
