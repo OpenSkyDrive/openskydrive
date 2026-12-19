@@ -2,6 +2,7 @@
 
 use crate::SAMPLE_RATE;
 use crate::instructions::TOOL_NAME;
+use crate::language::Language;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -13,6 +14,15 @@ pub struct SessionSettings {
     pub instructions: String,
     /// The voice the model speaks with.
     pub voice: String,
+    /// The language the person speaks and the model answers in.
+    pub language: Language,
+}
+
+impl SessionSettings {
+    /// The instructions with the part about the language added.
+    pub fn full_instructions(&self) -> String {
+        format!("{}\n\n# Language\n{}", self.instructions.trim_end(), self.language.instruction())
+    }
 }
 
 /// How sure speech detection must be before it reports speech, from 0 to 1.
@@ -25,26 +35,10 @@ pub fn session_update(settings: &SessionSettings) -> Value {
         "type": "session.update",
         "session": {
             "type": "realtime",
-            "instructions": settings.instructions,
+            "instructions": settings.full_instructions(),
             "output_modalities": ["audio"],
             "audio": {
-                "input": {
-                    "format": format,
-                    "transcription": { "model": "gpt-4o-mini-transcribe", "language": "en" },
-                    // Filters room noise before speech detection sees it; "far_field" is the
-                    // setting for a laptop or room microphone.
-                    "noise_reduction": { "type": "far_field" },
-                    "turn_detection": {
-                        "type": "server_vad",
-                        // Above the default of 0.5, so a keyboard or a cough is less likely
-                        // to count as the person speaking and cut the assistant off.
-                        "threshold": SPEECH_THRESHOLD,
-                        // The app decides both: a sound must not end a reply before it
-                        // is known to be speech, and noise must not be answered.
-                        "create_response": false,
-                        "interrupt_response": false,
-                    },
-                },
+                "input": audio_input(settings.language),
                 "output": { "format": format, "voice": settings.voice },
             },
             "tools": [{
@@ -63,6 +57,41 @@ pub fn session_update(settings: &SessionSettings) -> Value {
             }],
             "tool_choice": "auto",
             "parallel_tool_calls": false,
+        },
+    })
+}
+
+/// The microphone side of the session, in full: a partial object could leave the service to
+/// fill the rest with its defaults.
+fn audio_input(language: Language) -> Value {
+    json!({
+        "format": { "type": "audio/pcm", "rate": SAMPLE_RATE },
+        "transcription": { "model": "gpt-4o-mini-transcribe", "language": language.code() },
+        // Filters room noise before speech detection sees it; "far_field" is the
+        // setting for a laptop or room microphone.
+        "noise_reduction": { "type": "far_field" },
+        "turn_detection": {
+            "type": "server_vad",
+            // Above the default of 0.5, so a keyboard or a cough is less likely
+            // to count as the person speaking and cut the assistant off.
+            "threshold": SPEECH_THRESHOLD,
+            // The app decides both: a sound must not end a reply before it
+            // is known to be speech, and noise must not be answered.
+            "create_response": false,
+            "interrupt_response": false,
+        },
+    })
+}
+
+/// Switches a running session to the language in `settings`: the instructions and the
+/// transcription only. The voice is left out, since it cannot change once the model has spoken.
+pub fn language_update(settings: &SessionSettings) -> Value {
+    json!({
+        "type": "session.update",
+        "session": {
+            "type": "realtime",
+            "instructions": settings.full_instructions(),
+            "audio": { "input": audio_input(settings.language) },
         },
     })
 }
@@ -278,7 +307,11 @@ mod tests {
 
     #[test]
     fn session_update_filters_noise_before_speech_detection() {
-        let settings = SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() };
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            language: Language::English,
+        };
         let input = &session_update(&settings)["session"]["audio"]["input"];
         assert_eq!(input["noise_reduction"]["type"], "far_field");
         let threshold = input["turn_detection"]["threshold"].as_f64().unwrap_or_default();
@@ -287,7 +320,11 @@ mod tests {
 
     #[test]
     fn session_update_declares_the_tool_and_formats() {
-        let settings = SessionSettings { instructions: "hi".to_owned(), voice: "marin".to_owned() };
+        let settings = SessionSettings {
+            instructions: "hi".to_owned(),
+            voice: "marin".to_owned(),
+            language: Language::English,
+        };
         let event = session_update(&settings);
         assert_eq!(event["session"]["type"], "realtime");
         assert_eq!(event["session"]["tools"][0]["name"], TOOL_NAME);

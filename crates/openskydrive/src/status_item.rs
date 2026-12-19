@@ -1,5 +1,6 @@
-//! The menu-bar item: shows that a session is running and offers Stop, Quit and a switch for
-//! the assistant's cursor. When a newer version is known, a line in the menu says so.
+//! The menu-bar item: shows that a session is running and offers Stop, Quit, a switch for
+//! the assistant's cursor, and the choice of the language it speaks and of its voice. When a
+//! newer version is known, a line in the menu says so.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -10,11 +11,19 @@ use objc2_app_kit::{
     NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
+use osd_engine::Language;
+use osd_engine::language::VOICES;
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 /// Marks the menu line that tells of a newer version, so it can be found again.
 const UPDATE_ITEM_TAG: isize = 1;
+/// The tag of the first language in the Language submenu; the others follow in the order of
+/// [`Language::ALL`].
+const FIRST_LANGUAGE_TAG: isize = 100;
+/// The tag of the first voice in the Voice submenu; the others follow in the order of
+/// [`VOICES`].
+const FIRST_VOICE_TAG: isize = 200;
 /// Marks the first menu line, which says whether the assistant is listening.
 const HEADER_ITEM_TAG: isize = 3;
 /// Marks the line that pauses or resumes listening.
@@ -40,6 +49,14 @@ pub struct Actions {
     pub is_cursor_shown: Cell<bool>,
     /// Shows or hides the assistant's cursor.
     pub on_cursor_shown: Box<dyn Fn(bool)>,
+    /// The language the assistant speaks; the tick in the Language submenu follows it.
+    pub language: Cell<Language>,
+    /// Switches the assistant to another language.
+    pub on_language: Box<dyn Fn(Language)>,
+    /// The voice the assistant speaks with now, in its current language.
+    pub current_voice: Box<dyn Fn() -> String>,
+    /// Switches the current language to another voice.
+    pub on_voice: Box<dyn Fn(&str)>,
     /// Whether listening is paused.
     pub is_paused: Box<dyn Fn() -> bool>,
     /// Listening: stop what the assistant is saying and doing, and pause listening.
@@ -78,6 +95,36 @@ define_class!(
             (actions.on_cursor_shown)(is_shown);
         }
 
+        #[unsafe(method(chooseLanguage:))]
+        fn choose_language(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(language) = language_for_tag(item.tag()) else { return };
+            let actions = self.ivars();
+            // SAFETY: the item belongs to the Language submenu, which the menu bar item keeps
+            // alive while its items can be chosen.
+            if let Some(menu) = unsafe { item.menu() } {
+                for (index, _) in Language::ALL.iter().enumerate() {
+                    if let Some(other) = menu.itemWithTag(language_tag(index)) {
+                        other.setState(tick(other.tag() == item.tag()));
+                    }
+                }
+            }
+            if actions.language.replace(language) != language {
+                (actions.on_language)(language);
+            }
+        }
+
+        #[unsafe(method(chooseVoice:))]
+        fn choose_voice(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(voice) = voice_for_tag(item.tag()) else { return };
+            // SAFETY: as for the language: the Voice submenu outlives its items' actions.
+            if let Some(menu) = unsafe { item.menu() } {
+                tick_voice(&menu, voice);
+            }
+            (self.ivars().on_voice)(voice);
+        }
+
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: Option<&AnyObject>) {
             (self.ivars().on_quit)();
@@ -98,12 +145,17 @@ define_class!(
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
             let actions = self.ivars();
+            // The main menu and the Voice submenu both come here; each finds only its own lines.
             let (header, pause) = pause_titles((actions.is_paused)());
             if let Some(item) = menu.itemWithTag(HEADER_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(header));
             }
             if let Some(item) = menu.itemWithTag(PAUSE_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(pause));
+            }
+            if menu.itemWithTag(voice_tag(0)).is_some() {
+                // The language may have changed, and with it the voice.
+                tick_voice(menu, &(actions.current_voice)());
             }
             let Some(version) = actions.newer_version.get() else { return };
             if let Some(item) = menu.itemWithTag(UPDATE_ITEM_TAG) {
@@ -157,6 +209,33 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
     cursor.setState(tick(target.ivars().is_cursor_shown.get()));
     menu.addItem(&cursor);
+    let languages = NSMenu::new(mtm);
+    languages.setAutoenablesItems(false);
+    let current = target.ivars().language.get();
+    for (index, language) in Language::ALL.into_iter().enumerate() {
+        let title = NSString::from_str(language.name());
+        let choice = menu_item(mtm, &title, Some(sel!(chooseLanguage:)), &target);
+        choice.setTag(language_tag(index));
+        choice.setState(tick(language == current));
+        languages.addItem(&choice);
+    }
+    let language = menu_item(mtm, ns_string!("Language"), None, &target);
+    language.setSubmenu(Some(&languages));
+    menu.addItem(&language);
+    let voices = NSMenu::new(mtm);
+    voices.setAutoenablesItems(false);
+    for (index, voice) in VOICES.into_iter().enumerate() {
+        let title = NSString::from_str(&voice_title(voice));
+        let choice = menu_item(mtm, &title, Some(sel!(chooseVoice:)), &target);
+        choice.setTag(voice_tag(index));
+        voices.addItem(&choice);
+    }
+    tick_voice(&voices, &(target.ivars().current_voice)());
+    // The submenu does not retain its delegate either; `StatusItem` keeps the target alive.
+    voices.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+    let voice = menu_item(mtm, ns_string!("Voice"), None, &target);
+    voice.setSubmenu(Some(&voices));
+    menu.addItem(&voice);
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);
@@ -168,6 +247,43 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
     StatusItem { item, _target: target }
+}
+
+/// The tag of the language at `index` in [`Language::ALL`].
+fn language_tag(index: usize) -> isize {
+    FIRST_LANGUAGE_TAG + isize::try_from(index).unwrap_or(0)
+}
+
+/// The language whose menu item has `tag`.
+fn language_for_tag(tag: isize) -> Option<Language> {
+    let index = usize::try_from(tag.checked_sub(FIRST_LANGUAGE_TAG)?).ok()?;
+    Language::ALL.get(index).copied()
+}
+
+/// The tag of the voice at `index` in [`VOICES`].
+fn voice_tag(index: usize) -> isize {
+    FIRST_VOICE_TAG + isize::try_from(index).unwrap_or(0)
+}
+
+/// The voice whose menu item has `tag`.
+fn voice_for_tag(tag: isize) -> Option<&'static str> {
+    let index = usize::try_from(tag.checked_sub(FIRST_VOICE_TAG)?).ok()?;
+    VOICES.get(index).copied()
+}
+
+/// A voice's name as the menu shows it: `marin` becomes `Marin`.
+fn voice_title(voice: &str) -> String {
+    let mut letters = voice.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// Ticks `voice` in the Voice submenu and clears the others.
+fn tick_voice(menu: &NSMenu, voice: &str) {
+    for (index, name) in VOICES.into_iter().enumerate() {
+        if let Some(item) = menu.itemWithTag(voice_tag(index)) {
+            item.setState(tick(name == voice));
+        }
+    }
 }
 
 /// The tick beside a menu item that is switched on.
@@ -197,12 +313,34 @@ fn menu_item(
 
 #[cfg(test)]
 mod tests {
-    use super::{pause_titles, update_title};
+    use super::{
+        Language, VOICES, language_for_tag, language_tag, update_title, voice_for_tag, voice_tag, voice_title,
+    };
+
+    #[test]
+    fn every_voice_has_its_own_tag_and_a_capitalised_title() {
+        for (index, voice) in VOICES.into_iter().enumerate() {
+            assert_eq!(voice_for_tag(voice_tag(index)), Some(voice));
+        }
+        assert_eq!(voice_for_tag(voice_tag(VOICES.len())), None);
+        assert_eq!(voice_for_tag(language_tag(0)), None);
+        assert_eq!(voice_title("marin"), "Marin");
+        assert_eq!(voice_title(""), "");
+    }
 
     #[test]
     fn the_pause_line_says_what_it_will_do() {
-        assert_eq!(pause_titles(false), ("OpenSkyDrive is listening", "Pause Listening (Esc Esc)"));
-        assert_eq!(pause_titles(true), ("OpenSkyDrive is paused", "Resume Listening (Esc Esc)"));
+        assert_eq!(super::pause_titles(false), ("OpenSkyDrive is listening", "Pause Listening (Esc Esc)"));
+        assert_eq!(super::pause_titles(true), ("OpenSkyDrive is paused", "Resume Listening (Esc Esc)"));
+    }
+
+    #[test]
+    fn every_language_has_its_own_tag() {
+        for (index, language) in Language::ALL.into_iter().enumerate() {
+            assert_eq!(language_for_tag(language_tag(index)), Some(language));
+        }
+        assert_eq!(language_for_tag(1), None);
+        assert_eq!(language_for_tag(language_tag(Language::ALL.len())), None);
     }
 
     #[test]

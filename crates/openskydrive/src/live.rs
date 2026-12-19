@@ -223,13 +223,15 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             Err(error) => tracing::warn!(%error, "no session log will be written"),
         }
     }
+    let language = options.language.unwrap_or_else(crate::preferences::language);
+    let voice = options.voice.clone().unwrap_or_else(|| crate::preferences::voice(language));
     session_log::record(
         "start",
         &format!(
-            "version {} model {} voice {} picture {width}x{height} audio {} wake word {}",
+            "version {} model {} language {} voice {voice} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
             options.model,
-            options.voice,
+            language.name(),
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
         ),
@@ -299,18 +301,23 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_broken: AtomicBool::new(false),
         refusals: AtomicU32::new(0),
     });
+    // The language and voice chosen last, read again before each renewed session so a choice
+    // made in the menu outlives the connection it was made in.
+    let spoken = Arc::new(Mutex::new(Spoken { language, voice: voice.clone() }));
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
         settings: SessionSettings {
             instructions: instructions::build(width, height, locator.is_some()),
-            voice: options.voice.clone(),
+            voice,
+            language,
         },
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
     };
     spawn_network(
         config,
+        Arc::clone(&spoken),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
         !options.exit_when_idle,
@@ -346,8 +353,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         let _ = listener_slot.set(listener);
     }
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
-    let menu_shared = Arc::clone(&shared);
     let menu_executor = Arc::clone(&executor);
+    let menu_shared = Arc::clone(&shared);
     let conductor = Conductor {
         shared,
         work,
@@ -393,7 +400,47 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                     shared.is_cursor_wanted.store(is_shown, Ordering::SeqCst);
                 }
             }),
-            is_paused: Box::new(move || menu_shared.is_paused.load(Ordering::SeqCst)),
+            is_paused: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.is_paused.load(Ordering::SeqCst)
+            }),
+            language: std::cell::Cell::new(language),
+            on_language: Box::new({
+                let (spoken, shared) = (Arc::clone(&spoken), Arc::clone(&menu_shared));
+                move |language| {
+                    session_log::record("language", language.name());
+                    if let Err(error) = crate::preferences::save_language(language) {
+                        tracing::warn!(%error, "could not remember the language");
+                    }
+                    let voice = crate::preferences::voice(language);
+                    let mut spoken = lock_spoken(&spoken);
+                    spoken.language = language;
+                    shared.send(EngineInput::Language(language));
+                    if spoken.voice != voice {
+                        session_log::record("voice", &voice);
+                        spoken.voice = voice;
+                        // The voice cannot change during a session, so a new one starts.
+                        shared.send(EngineInput::Renew);
+                    }
+                }
+            }),
+            current_voice: Box::new({
+                let spoken = Arc::clone(&spoken);
+                move || lock_spoken(&spoken).voice.clone()
+            }),
+            on_voice: Box::new(move |voice| {
+                let mut spoken = lock_spoken(&spoken);
+                if spoken.voice == voice {
+                    return;
+                }
+                session_log::record("voice", voice);
+                if let Err(error) = crate::preferences::save_voice(spoken.language, voice) {
+                    tracing::warn!(%error, "could not remember the voice");
+                }
+                voice.clone_into(&mut spoken.voice);
+                // The voice cannot change during a session, so a new one starts.
+                menu_shared.send(EngineInput::Renew);
+            }),
             on_stop: Box::new(move || {
                 // The conductor only stops when the process exits.
                 let _ = signals.send(Signal::StopKey);
@@ -636,6 +683,7 @@ fn spawn_screen_watch(
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
     config: RealtimeConfig,
+    spoken: Arc<Mutex<Spoken>>,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
     executor: SharedExecutor,
@@ -671,12 +719,15 @@ fn spawn_network(
             // ahead of the notice that it ended.
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
-            let result = runtime.block_on(osd_engine::realtime::run_session(
-                config.clone(),
-                &mut inputs,
-                &mut on_event,
-            ));
-            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
+            let mut config = config.clone();
+            {
+                let spoken = lock_spoken(&spoken);
+                config.settings.language = spoken.language;
+                config.settings.voice.clone_from(&spoken.voice);
+            }
+            let result =
+                runtime.block_on(osd_engine::realtime::run_session(config, &mut inputs, &mut on_event));
+            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit | SessionEnd::Renewed));
             let reason = match result {
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
@@ -684,6 +735,7 @@ fn spawn_network(
                     stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
+                Ok(SessionEnd::Renewed) => "the voice changed".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 // A service message can quote part of a refused key.
                 Err(error) => batch::without_key(&error.to_string()),
@@ -1101,6 +1153,18 @@ fn print_line(speaker: &str, text: &str) {
 }
 
 /// What `find` needs to ask a vision model where things are.
+/// The language and the voice the assistant speaks with.
+struct Spoken {
+    language: osd_engine::Language,
+    voice: String,
+}
+
+/// Locks the choice of language and voice. Each change is complete when made, so a panic
+/// elsewhere cannot leave it half done, and a poisoned lock is safe to use.
+fn lock_spoken(spoken: &Mutex<Spoken>) -> std::sync::MutexGuard<'_, Spoken> {
+    spoken.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
     model: String,
@@ -1135,7 +1199,7 @@ impl Worker {
         let mut calls: HashMap<String, CallLog> = HashMap::new();
         for work in queue {
             match work {
-                // Asleep or paused, the screen stays on this Mac like the microphone.
+                // Asleep, the screen stays on this Mac like the microphone.
                 Work::Picture | Work::Watch if self.shared.is_quiet() => {
                     self.shared.is_watch_queued.store(false, Ordering::SeqCst);
                 }

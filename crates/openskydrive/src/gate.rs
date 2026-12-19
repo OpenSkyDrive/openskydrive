@@ -63,9 +63,9 @@ pub fn classify(transcript: &str) -> Heard {
         .split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    // Sessions are English for now, so text in another script is noise that was "heard"
-    // as a foreign word.
-    let is_request = |word: &&str| word.is_ascii() && !ACKNOWLEDGEMENTS.contains(word) && !is_filler(word);
+    // Sessions are in English or Italian, so text in another script is noise that was
+    // "heard" as a foreign word.
+    let is_request = |word: &&str| is_latin(word) && !ACKNOWLEDGEMENTS.contains(word) && !is_filler(word);
     if words.iter().any(is_request) {
         return Heard::Request;
     }
@@ -73,6 +73,11 @@ pub fn classify(transcript: &str) -> Heard {
         return Heard::Acknowledgement;
     }
     Heard::Noise
+}
+
+/// True for a word in the Latin script, accented letters included ("perché", "città").
+fn is_latin(word: &str) -> bool {
+    word.chars().all(|letter| letter.is_ascii() || ('\u{00C0}'..='\u{024F}').contains(&letter))
 }
 
 /// True for a sound people make while listening, however the transcriber spelled it: a
@@ -200,7 +205,19 @@ mod tests {
 
     #[test]
     fn everything_else_is_a_request() {
-        for transcript in ["Stop.", "No", "wait", "Okay, open Safari", "Yes", "Yeah, do it", "3", "Rock"] {
+        for transcript in [
+            "Stop.",
+            "No",
+            "wait",
+            "Okay, open Safari",
+            "Yes",
+            "Yeah, do it",
+            "3",
+            "Rock",
+            "Fermati",
+            "perché?",
+            "Sì",
+        ] {
             assert_eq!(classify(transcript), Heard::Request, "{transcript:?}");
         }
     }

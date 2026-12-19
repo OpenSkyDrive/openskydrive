@@ -43,6 +43,9 @@ pub struct Session {
     is_reply_owed_to_person: bool,
     /// A sound was heard and the app has not yet said whether it gets a reply.
     is_sound_unanswered: bool,
+    /// The service has confirmed the session's settings once. Later confirmations follow a
+    /// change of language and are not a new start.
+    is_ready_reported: bool,
 }
 
 impl Session {
@@ -71,6 +74,7 @@ impl Session {
             is_reply_owed: false,
             is_reply_owed_to_person: false,
             is_sound_unanswered: false,
+            is_ready_reported: false,
         }
     }
 
@@ -117,6 +121,21 @@ impl Session {
                 self.is_sound_unanswered = false;
                 vec![protocol::audio_clear()]
             }
+            EngineInput::Language(language) => {
+                if language == self.settings.language {
+                    return Vec::new();
+                }
+                self.settings.language = language;
+                // Before the service has created the session, the full settings it is sent
+                // then already carry the new language.
+                if self.is_ready_reported {
+                    vec![protocol::language_update(&self.settings)]
+                } else {
+                    Vec::new()
+                }
+            }
+            // The connection itself handles this; there is nothing to send.
+            EngineInput::Renew => Vec::new(),
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;
@@ -134,7 +153,10 @@ impl Session {
         };
         match event {
             ServerEvent::SessionCreated => (vec![protocol::session_update(&self.settings)], Vec::new()),
-            ServerEvent::SessionUpdated => (Vec::new(), vec![EngineEvent::Ready]),
+            ServerEvent::SessionUpdated => {
+                let is_first = !std::mem::replace(&mut self.is_ready_reported, true);
+                (Vec::new(), if is_first { vec![EngineEvent::Ready] } else { Vec::new() })
+            }
             ServerEvent::SpeechStarted => {
                 self.is_sound_unanswered = true;
                 (Vec::new(), vec![EngineEvent::SpeechStarted])
@@ -275,11 +297,42 @@ mod tests {
     }
 
     fn fresh_session() -> Session {
-        Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+        Session::new(SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            language: crate::Language::English,
+        })
     }
 
     fn types(messages: &[Value]) -> Vec<&str> {
         messages.iter().filter_map(|message| message["type"].as_str()).collect()
+    }
+
+    #[test]
+    fn a_new_language_updates_a_running_session_without_a_second_ready() {
+        let mut session = fresh_session();
+        let (_, events) = session.incoming(r#"{"type":"session.updated"}"#);
+        assert_eq!(events, vec![EngineEvent::Ready]);
+        let messages = session.outgoing(EngineInput::Language(crate::Language::Italian));
+        assert_eq!(types(&messages), vec!["session.update"]);
+        assert!(
+            messages[0]["session"]["instructions"]
+                .as_str()
+                .is_some_and(|text| text.contains("Speak Italian"))
+        );
+        assert_eq!(messages[0]["session"]["audio"]["input"]["transcription"]["language"], "it");
+        assert!(messages[0]["session"]["audio"].get("output").is_none());
+        let (_, events) = session.incoming(r#"{"type":"session.updated"}"#);
+        assert!(events.is_empty());
+        assert!(session.outgoing(EngineInput::Language(crate::Language::Italian)).is_empty());
+    }
+
+    #[test]
+    fn a_language_chosen_before_the_session_exists_goes_in_its_settings() {
+        let mut session = fresh_session();
+        assert!(session.outgoing(EngineInput::Language(crate::Language::Italian)).is_empty());
+        let (messages, _) = session.incoming(r#"{"type":"session.created"}"#);
+        assert_eq!(messages[0]["session"]["audio"]["input"]["transcription"]["language"], "it");
     }
 
     const CALL_STARTED: &str = r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i1","call_id":"c1","name":"act"}}"#;
@@ -598,7 +651,11 @@ mod reply_tests {
     }
 
     fn fresh_session() -> Session {
-        Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+        Session::new(SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            language: crate::Language::English,
+        })
     }
 
     fn types(messages: &[Value]) -> Vec<&str> {
