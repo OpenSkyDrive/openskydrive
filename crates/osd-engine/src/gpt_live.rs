@@ -678,9 +678,29 @@ pub async fn run_session(
             break if is_renewal_requested { SessionEnd::Renewed } else { SessionEnd::TimeLimit };
         }
     };
-    // Closing is a courtesy; the session is over either way. `session.close` ends billing at
-    // once instead of when the service notices the socket is gone.
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, writer.send(send(json!({ "type": "session.close" })))).await;
+    // `session.close` ends billing at once instead of when the service notices the socket is
+    // gone. Its answer, `session.closed`, confirms it and carries the final billed seconds,
+    // so it is awaited briefly; the session is over either way.
+    if end != SessionEnd::ServerClosed {
+        trace("->", "session.close");
+        let _ =
+            tokio::time::timeout(CLOSE_TIMEOUT, writer.send(send(json!({ "type": "session.close" })))).await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            while let Some(Ok(message)) = reader.next().await {
+                let Message::Text(text) = message else { continue };
+                if !text.as_str().contains("\"session.closed\"") {
+                    continue;
+                }
+                trace("<-", text.as_str());
+                let (_, closing) = session.incoming(text.as_str(), Instant::now());
+                for event in closing {
+                    let _ = on_event(event);
+                }
+                break;
+            }
+        })
+        .await;
+    }
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, writer.close()).await;
     Ok(end)
 }
