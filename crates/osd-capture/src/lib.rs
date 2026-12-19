@@ -8,6 +8,17 @@ pub mod macos;
 
 use std::time::Duration;
 
+/// A picture as raw pixels, for video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pixels {
+    /// Red, green, blue and one unused byte per pixel, `width * 4` bytes per row.
+    pub rgbx: Vec<u8>,
+    /// Width in pixels, always even.
+    pub width: u32,
+    /// Height in pixels, always even.
+    pub height: u32,
+}
+
 /// One picture of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {

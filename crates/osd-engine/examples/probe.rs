@@ -23,6 +23,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             language: osd_engine::Language::English,
         },
         backend_model: String::new(),
+        speech_eagerness: String::new(),
+        standby_seconds: None,
         max_session: None,
     };
     let (inputs, engine_inputs) = unbounded_channel();

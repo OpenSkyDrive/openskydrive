@@ -75,6 +75,8 @@ impl Harness {
             is_asleep: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             words_heard: std::sync::atomic::AtomicU64::new(0),
+            is_video_live: AtomicBool::new(false),
+            video_interval_ms: std::sync::atomic::AtomicU64::new(250),
             is_cursor_wanted: AtomicBool::new(true),
             inputs,
             turn: AtomicU64::new(0),

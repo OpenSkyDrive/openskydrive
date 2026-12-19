@@ -54,6 +54,12 @@ pub struct RealtimeConfig {
     /// With a GPT-Live model, the Responses model it hands the work on the screen to, as
     /// `MODEL` or `MODEL:EFFORT` with its reasoning effort. Unused with a realtime model.
     pub backend_model: String,
+    /// With a GPT-Live model: how readily it takes its turn to speak, `low`, `medium` or
+    /// `high`; empty for the service's default.
+    pub speech_eagerness: String,
+    /// With GPT-Live over WebRTC: go on standby, billed at the lower rate, after this many
+    /// seconds (5 to 60) without words, and wake when the person speaks. `None` stays active.
+    pub standby_seconds: Option<u32>,
     /// End the session after this long, so the caller can start a fresh one before the
     /// service's own limit cuts it off mid-sentence. `None` means no limit.
     pub max_session: Option<std::time::Duration>,
@@ -421,6 +427,8 @@ mod tests {
             model: String::new(),
             settings: settings(),
             backend_model: String::new(),
+            speech_eagerness: String::new(),
+            standby_seconds: None,
             max_session: None,
         };
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

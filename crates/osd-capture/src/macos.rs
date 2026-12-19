@@ -1,13 +1,15 @@
 //! Capture of the primary display through ScreenCaptureKit.
 
-use crate::{CaptureError, Frame, PixelLayout, Region, picture_size, thumbnail};
+use crate::{CaptureError, Frame, PixelLayout, Pixels, Region, picture_size, thumbnail};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGImage, CGMainDisplayID};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGMainDisplayID,
+};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
@@ -125,14 +127,34 @@ impl ScreenCapturer {
         self.capture_with(&configuration)
     }
 
+    /// Takes one picture as raw pixels, for live video, under the same rules as
+    /// [`ScreenCapturer::capture`]. Odd sizes lose their last row or column.
+    ///
+    /// # Errors
+    /// As [`ScreenCapturer::capture`].
+    pub fn capture_pixels(&self) -> Result<Pixels, CaptureError> {
+        self.capture_image(&self.configuration, image_pixels)
+    }
+
     fn capture_with(&self, configuration: &SCStreamConfiguration) -> Result<Frame, CaptureError> {
+        let (jpeg, thumbnail) = self.capture_image(configuration, encode_jpeg)?;
+        Ok(Frame { jpeg, width: self.width, height: self.height, thumbnail })
+    }
+
+    /// Takes one picture and turns it into `T` with `convert`, on the thread ScreenCaptureKit
+    /// calls back on.
+    fn capture_image<T: Send + 'static>(
+        &self,
+        configuration: &SCStreamConfiguration,
+        convert: fn(&CGImage) -> Result<T, CaptureError>,
+    ) -> Result<T, CaptureError> {
         let (filter, _, _) = primary_display_filter(self.is_hidden)?;
         let (sender, receiver) = mpsc::channel();
         let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
             // SAFETY: ScreenCaptureKit passes either a valid image or null, and either a valid
             // error or null, both alive for the duration of this call.
             let result = match unsafe { (image.as_ref(), error.as_ref()) } {
-                (Some(image), _) => encode_jpeg(image),
+                (Some(image), _) => convert(image),
                 (None, Some(error)) => Err(CaptureError::System(error.localizedDescription().to_string())),
                 (None, None) => Err(CaptureError::System("no picture was returned".to_owned())),
             };
@@ -148,8 +170,7 @@ impl ScreenCapturer {
                 Some(&handler),
             );
         }
-        let (jpeg, thumbnail) = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
-        Ok(Frame { jpeg, width: self.width, height: self.height, thumbnail })
+        receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)?
     }
 }
 
@@ -221,6 +242,42 @@ fn encode_jpeg(image: &CGImage) -> Result<(Vec<u8>, Vec<u8>), CaptureError> {
         bitmap.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
     };
     data.map(|data| (data.to_vec(), cells)).ok_or(CaptureError::Encoding)
+}
+
+/// The picture's pixels, drawn into a buffer of known layout: red, green, blue, unused.
+fn image_pixels(image: &CGImage) -> Result<Pixels, CaptureError> {
+    let (full_width, full_height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    // Video needs even sizes; the last row or column, if odd, is left out.
+    let (width, height) = (full_width & !1, full_height & !1);
+    if width == 0 || height == 0 {
+        return Err(CaptureError::Encoding);
+    }
+    let bytes_per_row = width.checked_mul(4).ok_or(CaptureError::Encoding)?;
+    let length = buffer_len(bytes_per_row, height).ok_or(CaptureError::Encoding)?;
+    let mut rgbx = vec![0_u8; length];
+    let space = CGColorSpace::new_device_rgb().ok_or(CaptureError::Encoding)?;
+    // SAFETY: the buffer holds `bytes_per_row * height` bytes and outlives the context, which
+    // is dropped at the end of this block; the layout matches the arguments.
+    unsafe {
+        let context = CGBitmapContextCreate(
+            rgbx.as_mut_ptr().cast(),
+            width,
+            height,
+            8,
+            bytes_per_row,
+            Some(&space),
+            CGImageAlphaInfo::NoneSkipLast.0,
+        )
+        .ok_or(CaptureError::Encoding)?;
+        // Drawn at its full size with the top edges aligned, so a cut row is the bottom one.
+        let rect = CGRect {
+            origin: CGPoint { x: 0.0, y: height as f64 - full_height as f64 },
+            size: CGSize { width: full_width as f64, height: full_height as f64 },
+        };
+        CGContext::draw_image(Some(&context), rect, Some(image));
+    }
+    let to_u32 = |value: usize| u32::try_from(value).map_err(|_| CaptureError::Encoding);
+    Ok(Pixels { rgbx, width: to_u32(width)?, height: to_u32(height)? })
 }
 
 /// The picture's coarse brightness map, or an empty one when the pixels cannot be read.

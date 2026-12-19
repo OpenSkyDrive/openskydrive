@@ -30,6 +30,8 @@ async fn main() {
         },
         backend_model: std::env::var("OSD_BACKEND_MODEL")
             .unwrap_or_else(|_| gpt_live::DEFAULT_BACKEND_MODEL.to_owned()),
+        speech_eagerness: String::new(),
+        standby_seconds: None,
         max_session: None,
     };
     let (inputs, mut queue) = tokio::sync::mpsc::unbounded_channel();

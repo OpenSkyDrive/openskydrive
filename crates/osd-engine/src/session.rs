@@ -139,8 +139,9 @@ impl Session {
             // The realtime model speaks for itself; `say` is refused before it gets here.
             EngineInput::Renew
             | EngineInput::Suspend
-            | EngineInput::Backend(_)
-            | EngineInput::Commentary(_) => Vec::new(),
+            | EngineInput::Commentary(_)
+            | EngineInput::VideoFrame { .. }
+            | EngineInput::Backend(_) => Vec::new(),
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;

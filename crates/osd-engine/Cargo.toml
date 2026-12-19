@@ -7,7 +7,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait = "0.1"
 base64 = "0.23.1"
+bytes = "1"
+openh264 = "0.9.10"
+opus = "0.4.0"
+rtc = "0.21.4"
+webrtc = "0.21.4"
 futures-util = "0.3.34"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde_json = "1.0.157"
@@ -20,4 +26,5 @@ ureq = { version = "3.6.0", features = ["json"] }
 workspace = true
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 osd-command = { path = "../osd-command" }

@@ -66,6 +66,8 @@ pub const TICK: Duration = Duration::from_millis(200);
 /// The loudest sample of an output chunk that still counts as silence. The service sends
 /// audio all the time, silence included, since it listens and speaks at once.
 const SILENCE_PEAK: i16 = 32;
+/// How many event ids are remembered to drop replayed events.
+const SEEN_EVENTS: usize = 512;
 /// The most text one `session.thinking.append` may carry: the service allows 500 tokens.
 const MAX_APPEND_CHARS: usize = 1500;
 
@@ -74,15 +76,23 @@ pub fn is_live_model(model: &str) -> bool {
     model.starts_with("gpt-live-")
 }
 
-/// What the voice model is told: who it is, that it cannot see the screen, and to delegate.
-pub fn voice_instructions(language: Language) -> String {
+/// What the voice model is told: who it is, what it sees, and when to delegate. With
+/// `sees_screen` it gets the screen as live video; without, it sees nothing and delegates
+/// everything about the screen.
+pub fn voice_instructions(language: Language, sees_screen: bool) -> String {
+    let screen = if sees_screen {
+        "- You see the user's main display as live video. Answer questions about what is on it yourself, at once: what is open, what a video shows, what changes. When the user asks you to watch or follow something, such as a video, watch it yourself and say what happens in short sentences as it happens.
+- The video is sampled and small text can be wrong in it. To read small text exactly, and for everything that needs the mouse or keyboard (doing something in an app or on the web, typing, clicking, opening, pointing at something), delegate at once, without asking first: the backend gets sharp pictures."
+    } else {
+        "- You cannot see the screen or use the computer yourself. Delegate at once, without asking first, every request that involves the computer: doing something in an app or on the web, typing, clicking, opening, finding, reading or describing what is on the screen, watching or following something on it such as a video, pointing at something. Never guess what is on the screen.
+- While the backend watches something for the user, it sends short updates for you to say: say each one briefly as it comes. If the user speaks, the watching stops; listen to them."
+    };
     format!(
         "You are OpenSkyDrive, a voice assistant that shares the user's Mac. You talk with the user; a backend agent works on their computer for you.
 
 # How to behave
 - Be brief: one short sentence, about a dozen words at most, unless the user asks for more. No greeting, no filler, no repeating the request back, no offers of further help.
-- You cannot see the screen or use the computer yourself. Delegate at once, without asking first, every request that involves the computer: doing something in an app or on the web, typing, clicking, opening, finding, reading or describing what is on the screen, watching or following something on it such as a video, pointing at something. Never guess what is on the screen.
-- While the backend watches something for the user, it sends short updates for you to say: say each one briefly as it comes. If the user speaks, the watching stops; listen to them.
+{screen}
 - While the backend works, say nothing, or at most two or three words. When its result arrives, tell the user the outcome in a few words. Never invent a result the backend did not report.
 - If what you hear is only noise, an unclear sound, or talk that is not meant for you, say nothing.
 - If a request is ambiguous or risky (deleting, sending, buying, changing settings), ask before delegating it.
@@ -129,7 +139,8 @@ fn act_tool() -> Value {
     })
 }
 
-/// The first message: the voice model, the voice, and the backend with its one tool.
+/// The first message over a WebSocket: the voice model, the voice, and the backend with its
+/// one tool.
 pub fn session_start(
     model: &str,
     settings: &SessionSettings,
@@ -138,40 +149,69 @@ pub fn session_start(
 ) -> Value {
     json!({
         "type": "session.start",
-        "session": session_config(model, settings, backend_model, backend_effort),
+        "session": session_config(model, settings, backend_model, backend_effort, false),
     })
 }
 
-/// The session's settings, as `session.start` sends them.
+/// The session's settings. With `over_webrtc`, audio travels on negotiated media tracks, so
+/// its format is left out, and the voice model sees the screen as video.
 pub fn session_config(
     model: &str,
     settings: &SessionSettings,
     backend_model: &str,
     backend_effort: &str,
+    over_webrtc: bool,
 ) -> Value {
+    session_config_with(model, settings, backend_model, backend_effort, over_webrtc, "medium", None)
+}
+
+/// [`session_config`] with how readily the voice model speaks (`speech_eagerness`: `low`,
+/// `medium` or `high`) and, over WebRTC, a standby after `standby_seconds` without words.
+pub fn session_config_with(
+    model: &str,
+    settings: &SessionSettings,
+    backend_model: &str,
+    backend_effort: &str,
+    over_webrtc: bool,
+    speech_eagerness: &str,
+    standby_seconds: Option<u32>,
+) -> Value {
+    let audio = if over_webrtc {
+        json!({ "output": { "voice": settings.voice } })
+    } else {
+        json!({ "format": { "type": "audio/pcm", "rate": SAMPLE_RATE }, "output": { "voice": settings.voice } })
+    };
     json!({
-        "model": model,
-        "instructions": voice_instructions(settings.language),
-        "audio": {
-            "format": { "type": "audio/pcm", "rate": SAMPLE_RATE },
-            "output": { "voice": settings.voice },
-        },
-        "speech_eagerness": "medium",
-        "delegation": {
-            "type": "responses",
-            // Waiting the longest allowed before an automatic acknowledgement keeps the
-            // voice from announcing quick work that is done before it would speak.
-            "acknowledgement_delay_ms": 800,
-            "responses": {
-                "model": backend_model,
-                "instructions": backend_instructions(settings),
-                "tools": [act_tool()],
-                "tool_choice": "auto",
-                "parallel_tool_calls": false,
-                "reasoning": { "effort": backend_effort },
+            "model": model,
+            "instructions": voice_instructions(settings.language, over_webrtc),
+            "audio": audio,
+            "speech_eagerness": if speech_eagerness.is_empty() { "medium" } else { speech_eagerness },
+            "delegation": {
+                "type": "responses",
+                // Waiting the longest allowed before an automatic acknowledgement keeps the
+                // voice from announcing quick work that is done before it would speak.
+                "acknowledgement_delay_ms": 800,
+                "responses": {
+                    "model": backend_model,
+                    "instructions": backend_instructions(settings),
+                    "tools": [act_tool()],
+                    "tool_choice": "auto",
+                    "parallel_tool_calls": false,
+                    "reasoning": { "effort": backend_effort },
+                },
             },
-        },
     })
+    .as_object()
+    .cloned()
+    .map(|mut session| {
+        // Standby exists only for sessions created over WebRTC.
+        if let (true, Some(seconds)) = (over_webrtc, standby_seconds) {
+            session.insert("wake_policy".to_owned(), json!({ "type": "speech" }));
+            session.insert("idle_timeout_s".to_owned(), json!(seconds.clamp(5, 60)));
+        }
+        Value::Object(session)
+    })
+    .unwrap_or_default()
 }
 
 /// Text the voice model takes into account without being asked to speak; `null` delegation
@@ -228,6 +268,11 @@ pub fn call_output(
 pub struct LiveSession {
     settings: SessionSettings,
     backend_model: String,
+    /// The session runs over WebRTC: the voice model sees the screen, its speech comes on a
+    /// media track (see [`LiveSession::output_audio`]) and is billed at the video rate.
+    over_webrtc: bool,
+    /// The last event ids seen, to drop the events a sideband replays when it attaches.
+    seen_events: std::collections::VecDeque<String>,
     is_ready: bool,
     /// Backend responses that started and have not ended.
     backend_responses: HashSet<String>,
@@ -256,9 +301,16 @@ pub struct LiveSession {
 impl LiveSession {
     /// Creates the state for a new connection.
     pub fn new(settings: SessionSettings, backend_model: &str) -> Self {
+        Self::with_transport(settings, backend_model, false)
+    }
+
+    /// Creates the state for a new connection, over WebRTC when `over_webrtc`.
+    pub fn with_transport(settings: SessionSettings, backend_model: &str, over_webrtc: bool) -> Self {
         Self {
             settings,
             backend_model: backend_model.to_owned(),
+            over_webrtc,
+            seen_events: std::collections::VecDeque::new(),
             is_ready: false,
             backend_responses: HashSet::new(),
             pending_calls: HashMap::new(),
@@ -359,7 +411,10 @@ impl LiveSession {
                 vec![
                     instruction(&format!(
                         "From now on: {}",
-                        voice_instructions(language).rsplit("# Language\n").next().unwrap_or_default()
+                        voice_instructions(language, self.over_webrtc)
+                            .rsplit("# Language\n")
+                            .next()
+                            .unwrap_or_default()
                     )),
                     json!({
                         "type": "session.update",
@@ -379,7 +434,8 @@ impl LiveSession {
             | EngineInput::Words(_)
             | EngineInput::ClearAudio
             | EngineInput::Renew
-            | EngineInput::Suspend => Vec::new(),
+            | EngineInput::Suspend
+            | EngineInput::VideoFrame { .. } => Vec::new(),
         }
     }
 
@@ -392,7 +448,20 @@ impl LiveSession {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
         let mut events = Vec::new();
         let mut outgoing = Vec::new();
+        if let Some(id) = event.get("event_id").and_then(Value::as_str) {
+            if self.seen_events.iter().any(|seen| seen == id) {
+                // Replayed by a sideband that just attached: already handled.
+                return (outgoing, events);
+            }
+            if self.seen_events.len() >= SEEN_EVENTS {
+                self.seen_events.pop_front();
+            }
+            self.seen_events.push_back(id.to_owned());
+        }
         match kind {
+            // Over WebRTC the speech comes on the media track; a sideband reflects it and the
+            // microphone as events too, which must not be played or sent again.
+            "session.output_audio.delta" | "session.input_audio.append" if self.over_webrtc => {}
             "session.started" if !self.is_ready => {
                 self.is_ready = true;
                 events.push(EngineEvent::Ready);
@@ -406,13 +475,7 @@ impl LiveSession {
                         bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect()
                     })
                     .unwrap_or_default();
-                // Silence is not passed on: played, it would look like speech to the app, keep
-                // the cursor speaking and, without echo cancellation, mute the microphone.
-                if samples.iter().all(|sample| sample.unsigned_abs() <= SILENCE_PEAK.unsigned_abs()) {
-                    return (outgoing, events);
-                }
-                self.spoke(now, &mut events);
-                events.push(EngineEvent::Audio(samples));
+                events.extend(self.output_audio(samples, now));
             }
             "session.output_transcript.delta" => {
                 self.spoke(now, &mut events);
@@ -450,6 +513,19 @@ impl LiveSession {
             _ => {}
         }
         (outgoing, events)
+    }
+
+    /// Speech of the voice model, at [`SAMPLE_RATE`]: the events for the app. Silence is not
+    /// passed on: played, it would look like speech to the app, keep the cursor speaking and,
+    /// without echo cancellation, mute the microphone.
+    pub fn output_audio(&mut self, samples: Vec<i16>, now: Instant) -> Vec<EngineEvent> {
+        if samples.iter().all(|sample| sample.unsigned_abs() <= SILENCE_PEAK.unsigned_abs()) {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        self.spoke(now, &mut events);
+        events.push(EngineEvent::Audio(samples));
+        events
     }
 
     /// The voice model made a sound or said a word: a reply has started, if none had.
@@ -565,13 +641,15 @@ impl LiveSession {
         let paused = usage.get("paused_seconds").and_then(Value::as_u64).unwrap_or(self.billed_paused);
         let active =
             usage.get("active_seconds").and_then(Value::as_u64).unwrap_or(total.saturating_sub(paused));
-        let step = Usage::Live {
-            active_seconds: active.saturating_sub(self.billed_active),
-            paused_seconds: paused.saturating_sub(self.billed_paused),
-        };
+        let (active_seconds, paused_seconds) =
+            (active.saturating_sub(self.billed_active), paused.saturating_sub(self.billed_paused));
         self.billed_active = self.billed_active.max(active);
         self.billed_paused = self.billed_paused.max(paused);
-        (step != Usage::Live { active_seconds: 0, paused_seconds: 0 }).then_some(step)
+        (active_seconds > 0 || paused_seconds > 0).then_some(Usage::Live {
+            active_seconds,
+            paused_seconds,
+            with_video: self.over_webrtc,
+        })
     }
 
     /// Called every [`TICK`]: reports a finished sentence of the person after a quiet
@@ -640,7 +718,10 @@ pub async fn run_session(
     let (mut writer, mut reader) = socket.split();
 
     let mut session = LiveSession::new(config.settings.clone(), &backend_model);
-    let start = session_start(&config.model, &config.settings, &backend_model, &backend_effort);
+    let start = json!({
+        "type": "session.start",
+        "session": session_config_with(&config.model, &config.settings, &backend_model, &backend_effort, false, &config.speech_eagerness, None),
+    });
     let send = |message: Value| Message::Text(message.to_string().into());
     trace("->", "session.start");
     tokio::time::timeout(SEND_TIMEOUT, writer.send(send(start)))
@@ -761,7 +842,7 @@ pub async fn run_session(
 /// With `OSD_LIVE_TRACE` set, prints what goes to and comes from the service to standard
 /// error, for trying the protocol out: messages from the service without their audio, and
 /// only the type of the app's own, whose pictures would fill the screen.
-fn trace(direction: &str, text: &str) {
+pub(crate) fn trace(direction: &str, text: &str) {
     static IS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*IS_ON.get_or_init(|| std::env::var_os("OSD_LIVE_TRACE").is_some())
         || text.contains("output_audio.delta")
@@ -799,6 +880,19 @@ mod tests {
         assert_eq!(split_backend("gpt-6-luna"), ("gpt-6-luna", "low"));
         assert_eq!(split_backend("gpt-6-luna:"), ("gpt-6-luna", "low"));
         assert_eq!(split_backend(" gpt-6.3-astra:medium "), ("gpt-6.3-astra", "medium"));
+    }
+
+    #[test]
+    fn reactivity_and_standby_go_in_the_settings_and_standby_only_over_webrtc() {
+        let settings = settings(Language::Italian);
+        let webrtc =
+            session_config_with("gpt-live-1.2", &settings, "gpt-6-luna", "low", true, "high", Some(90));
+        assert_eq!(webrtc["speech_eagerness"], "high");
+        assert_eq!(webrtc["wake_policy"]["type"], "speech");
+        assert_eq!(webrtc["idle_timeout_s"], 60, "clamped to the service's range");
+        let socket = session_config_with("gpt-live-1.2", &settings, "gpt-6-luna", "low", false, "", Some(30));
+        assert_eq!(socket["speech_eagerness"], "medium");
+        assert!(socket.get("wake_policy").is_none() && socket.get("idle_timeout_s").is_none());
     }
 
     #[test]
@@ -1050,7 +1144,7 @@ mod tests {
             events,
             vec![EngineEvent::Usage {
                 model: None,
-                usage: Usage::Live { active_seconds: 30, paused_seconds: 0 }
+                usage: Usage::Live { active_seconds: 30, paused_seconds: 0, with_video: false }
             }]
         );
         let (_, events) = session.incoming(
@@ -1061,7 +1155,7 @@ mod tests {
             events,
             vec![EngineEvent::Usage {
                 model: None,
-                usage: Usage::Live { active_seconds: 10, paused_seconds: 10 }
+                usage: Usage::Live { active_seconds: 10, paused_seconds: 10, with_video: false }
             }]
         );
         let (_, events) = session.incoming(r#"{"type":"session.usage.updated","usage":{"seconds":50}}"#, now);

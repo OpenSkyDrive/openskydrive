@@ -23,6 +23,14 @@ the version and date.
   moves; it stops early when the person speaks, pauses or interrupts. With GPT-Live the
   backend watches in steps of 6 seconds and starts each step with `say TEXT`, which the
   voice model says aloud at once, so the person hears what happens while it watches. (#107)
+- **Live Video (WebRTC):** a menu bar switch, off by default (`--live-video` at start). On,
+  GPT-Live sessions run over WebRTC: the microphone goes as Opus, the screen as H.264
+  video, and the voice comes back as Opus, while a sideband WebSocket attached to the same
+  session carries every event and command, pictures included. The voice model then sees
+  the screen: it answers questions about it and follows videos itself, and still hands
+  everything that needs the mouse or keyboard to the backend, which keeps its sharp
+  screenshots. It costs $0.07 a minute instead of $0.05, and each new session bills 15
+  seconds while it starts. Off, everything works as before. (#108)
 - **Language and voice in the menu bar:** Language switches between English and Italian
   at once, for both what is heard and what is said; Voice picks one of the ten realtime
   voices for the current language (`marin` in English and `alloy` in Italian at first).
@@ -39,6 +47,12 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
+- **Live settings in the menu bar** (with GPT-Live): Video Frame Rate (2, 4 or 6 pictures
+  a second, 4 by default, applied at once), Reactivity (`speech_eagerness`: low, medium or
+  high, medium by default) and Standby After Silence (off, 10, 30 or 60 s, 30 by default,
+  over WebRTC only: the session waits on standby at $0.02 a minute and wakes when the
+  person speaks). The last two start a new session, since the service takes them only at
+  the start. (#108)
 - **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
   flight pulls back before it takes off, stretches along its path, flies a touch past
   the target and settles on it, leaving a glowing trail. A click presses the wing flat

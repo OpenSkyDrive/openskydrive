@@ -45,6 +45,8 @@ pub enum Usage {
         active_seconds: u64,
         /// Seconds on standby, at the lower rate.
         paused_seconds: u64,
+        /// The screen was shared as video, which costs more per active minute.
+        with_video: bool,
     },
     /// One answer of a text model through the Responses API, pictures included in `input`.
     Text {
@@ -97,9 +99,9 @@ fn realtime_prices(model: &str) -> Option<RealtimePrices> {
     })
 }
 
-/// US dollars per minute of a GPT-Live session: active, then on standby. Video is not used.
-fn live_prices(model: &str) -> Option<(f64, f64)> {
-    is_model(model, "gpt-live-1.2").then_some((0.05, 0.02))
+/// US dollars per minute of a GPT-Live session: active, active with video, then on standby.
+fn live_prices(model: &str) -> Option<(f64, f64, f64)> {
+    is_model(model, "gpt-live-1.2").then_some((0.05, 0.07, 0.02))
 }
 
 fn text_prices(model: &str) -> Option<TextPrices> {
@@ -153,8 +155,9 @@ pub fn price(model: &str, usage: &Usage) -> Option<f64> {
         Usage::Transcription { audio_in, text_in, text_out } => {
             Some(per_million(audio_in, 3.0) + per_million(text_in, 1.25) + per_million(text_out, 5.0))
         }
-        Usage::Live { active_seconds, paused_seconds } => {
-            let (active, paused) = live_prices(model)?;
+        Usage::Live { active_seconds, paused_seconds, with_video } => {
+            let (audio, video, paused) = live_prices(model)?;
+            let active = if with_video { video } else { audio };
             Some(active_seconds as f64 * active / 60.0 + paused_seconds as f64 * paused / 60.0)
         }
         Usage::Text { input, cached_input, cache_write, output } => {
@@ -320,9 +323,12 @@ mod tests {
 
     #[test]
     fn a_live_session_is_priced_by_the_minute() {
-        let usage = Usage::Live { active_seconds: 120, paused_seconds: 60 };
+        let usage = Usage::Live { active_seconds: 120, paused_seconds: 60, with_video: false };
         let cost = price("gpt-live-1.2", &usage).expect("priced");
         assert!((cost - (0.10 + 0.02)).abs() < 1e-9, "{cost}");
+        let video = Usage::Live { active_seconds: 120, paused_seconds: 60, with_video: true };
+        let cost = price("gpt-live-1.2", &video).expect("priced");
+        assert!((cost - (0.14 + 0.02)).abs() < 1e-9, "{cost}");
         assert_eq!(price("gpt-live-1.1", &usage), None);
     }
 
