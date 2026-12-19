@@ -17,24 +17,24 @@ the version and date.
   voice model then sees the screen: it answers questions about it and follows videos
   itself, and still hands everything that needs the mouse or keyboard to the backend,
   which keeps its sharp screenshots. It costs $0.07 a minute instead of $0.05, and each
-  new session bills 15 seconds while it starts. Off, everything works as before.
+  new session bills 15 seconds while it starts. Off, everything works as before. (#102)
 - **Watching with spoken updates:** `watch SECONDS` (1 to 20) takes a picture every 2
   seconds and returns them all with the result, oldest first, for a video or anything that
   moves; it stops early when the person speaks, pauses or interrupts. With GPT-Live the
   backend watches in steps of 6 seconds and starts each step with `say TEXT`, which the
-  voice model says aloud at once, so the person hears what happens while it watches.
+  voice model says aloud at once, so the person hears what happens while it watches. (#102)
 - **GPT-Live engine, now the default:** `gpt-live-1.2` holds the conversation and hands work
   on the screen to a Responses model (`--backend-model`, `gpt-6.3-astra`), which drives the
   same `act` tool and gets a picture with each result (`osd-engine/src/gpt_live.rs`). The
   realtime engine stays available with `--model gpt-realtime-2.1`. Pausing closes a GPT-Live
   session, billed by the minute, and `--idle-minutes` (5) pauses after a quiet spell. The
-  menu's cost counts GPT-Live minutes and backend tokens.
+  menu's cost counts GPT-Live minutes and backend tokens. (#102)
 - **Language and voice in the menu bar:** Language switches between English and Italian
   at once, for both what is heard and what is said; Voice picks one of the ten realtime
   voices for the current language (`marin` in English and `alloy` in Italian at first).
-  Both are remembered, and `--language` and `--voice` set them at start.
+  Both are remembered, and `--language` and `--voice` set them at start. (#102)
 - **Cost so far:** the menu shows what the API use has cost since the app started,
-  estimated from the tokens each answer reports and OpenAI's list prices.
+  estimated from the tokens each answer reports and OpenAI's list prices. (#102)
 - **Named grids:** `grid board X1,Y1 X2,Y2 8x8 [flipped]` names a chess board or tile
   game once; its cells are then positions (`drag board:e2 board:e4`) and
   `wait until changed board` watches it, so a game needs no lookup per move.
@@ -49,25 +49,25 @@ the version and date.
   high, medium by default) and Standby After Silence (off, 10, 30 or 60 s, 30 by default,
   over WebRTC only: the session waits on standby at $0.02 a minute and wakes when the
   person speaks). The last two start a new session, since the service takes them only at
-  the start. The video bitrate rises to 2.5 Mbit/s for the higher frame rates.
+  the start. The video bitrate rises to 2.5 Mbit/s for the higher frame rates. (#102)
 - **A new cursor:** a compact dark blue pointer with rounded corners, a slightly hollow
   back edge and a blue glow, in place of the two-facet wing; the tip stays slightly
-  pointed, at the same hot spot, and every motion and mood is unchanged.
+  pointed, at the same hot spot, and every motion and mood is unchanged. (#102)
 - **Reasoning effort in the menu:** Backend Model offers GPT-6.3 Astra and GPT-6 Luna with
   a slider below for the reasoning effort (low to max). Both apply at once, through
-  `session.update`, without a new session; `--backend-model` takes `MODEL:EFFORT`.
+  `session.update`, without a new session; `--backend-model` takes `MODEL:EFFORT`. (#102)
 - **GPT-6.3 Astra instead of GPT-6 Luna for the GPT-Live backend.** It costs about 80
   times as much per token ($8 in, $40 out per million); the menu's cost now also counts
   cache writes, which Astra bills at $10 per million. Finding things by description
-  (`--locator-model`) stays on GPT-6 Luna, which is cheap and exact enough for it.
+  (`--locator-model`) stays on GPT-6 Luna, which is cheap and exact enough for it. (#102)
 - **Backend Model in the menu bar** (with GPT-Live): GPT-6.3 Astra or GPT-6 Luna. The
   choice is remembered, and a new session starts with it at the next quiet moment, the
   recent conversation carried over. `--backend-model` still sets it at start.
 - **Escape twice pauses:** it stops what the assistant is doing as before, and also stops
   listening and looking until it is pressed twice again; the cursor hides meanwhile. The
-  menu's Stop line became Pause Listening / Resume Listening.
+  menu's Stop line became Pause Listening / Resume Listening. (#102)
 - **Words in Italian count as speech:** while the assistant is busy, a transcript with
-  accented letters is no longer taken for noise.
+  accented letters is no longer taken for noise. (#102)
 - **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
   flight pulls back before it takes off, stretches along its path, flies a touch past
   the target and settles on it, leaving a glowing trail. A click presses the wing flat
