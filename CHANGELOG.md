@@ -31,10 +31,10 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
-- **GPT-6.3 Astra instead of GPT-6 Luna** for the backend and for finding things by
-  description (`--locator-model`). It costs about 80 times as much per token ($8 in, $40
-  out per million); the menu's cost now also counts cache writes, which Astra bills at $10
-  per million.
+- **GPT-6.3 Astra instead of GPT-6 Luna for the GPT-Live backend.** It costs about 80
+  times as much per token ($8 in, $40 out per million); the menu's cost now also counts
+  cache writes, which Astra bills at $10 per million. Finding things by description
+  (`--locator-model`) stays on GPT-6 Luna, which is cheap and exact enough for it.
 - **Escape twice pauses:** it stops what the assistant is doing as before, and also stops
   listening and looking until it is pressed twice again; the cursor hides meanwhile. The
   menu's Stop line became Pause Listening / Resume Listening.
