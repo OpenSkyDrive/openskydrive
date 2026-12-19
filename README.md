@@ -115,7 +115,8 @@ Applications and opens it. The app then asks for two things, once:
 
 After that it is listening. Open OpenSkyDrive from Applications or Spotlight whenever you want
 it; `◉ OSD` in the menu bar pauses or quits it and chooses the language
-(English or Italian) and the voice, and pressing Escape twice stops what it is doing and
+(English or Italian) and the voice. It also shows what the API use has cost since the app
+started. Pressing Escape twice stops what it is doing and
 pauses listening until pressed again.
 
 > Releases are not yet notarised by Apple. The command above works as it is; an app

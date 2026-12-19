@@ -1,6 +1,6 @@
-//! The menu-bar item: shows that a session is running and offers Stop, Quit, a switch for
-//! the assistant's cursor, and the choice of the language it speaks and of its voice. When a
-//! newer version is known, a line in the menu says so.
+//! The menu-bar item: shows that a session is running and what its API use has cost so far,
+//! and offers Stop, Quit, a switch for the assistant's cursor, and the choice of the language
+//! it speaks and of its voice. When a newer version is known, a line in the menu says so.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -24,6 +24,8 @@ const FIRST_LANGUAGE_TAG: isize = 100;
 /// The tag of the first voice in the Voice submenu; the others follow in the order of
 /// [`VOICES`].
 const FIRST_VOICE_TAG: isize = 200;
+/// Marks the menu line that shows the cost so far.
+const COST_ITEM_TAG: isize = 2;
 /// Marks the first menu line, which says whether the assistant is listening.
 const HEADER_ITEM_TAG: isize = 3;
 /// Marks the line that pauses or resumes listening.
@@ -36,6 +38,11 @@ fn pause_titles(is_paused: bool) -> (&'static str, &'static str) {
     } else {
         ("OpenSkyDrive is listening", "Pause Listening (Esc Esc)")
     }
+}
+
+/// The menu line for the cost so far, such as `API cost since start: $0.042`.
+pub fn cost_title(summary: &str) -> String {
+    format!("API cost since start: {summary}")
 }
 
 /// The menu line for a newer version.
@@ -57,6 +64,8 @@ pub struct Actions {
     pub current_voice: Box<dyn Fn() -> String>,
     /// Switches the current language to another voice.
     pub on_voice: Box<dyn Fn(&str)>,
+    /// The cost of the API use so far, for the menu, such as `$0.042`.
+    pub cost: Box<dyn Fn() -> String>,
     /// Whether listening is paused.
     pub is_paused: Box<dyn Fn() -> bool>,
     /// Listening: stop what the assistant is saying and doing, and pause listening.
@@ -146,6 +155,9 @@ define_class!(
         fn menu_needs_update(&self, menu: &NSMenu) {
             let actions = self.ivars();
             // The main menu and the Voice submenu both come here; each finds only its own lines.
+            if let Some(item) = menu.itemWithTag(COST_ITEM_TAG) {
+                item.setTitle(&NSString::from_str(&cost_title(&(actions.cost)())));
+            }
             let (header, pause) = pause_titles((actions.is_paused)());
             if let Some(item) = menu.itemWithTag(HEADER_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(header));
@@ -202,6 +214,11 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     header.setTag(HEADER_ITEM_TAG);
     header.setEnabled(false);
     menu.addItem(&header);
+    // Filled in each time the menu opens; see `menu_needs_update`.
+    let cost = menu_item(mtm, &NSString::from_str(&cost_title(&(target.ivars().cost)())), None, &target);
+    cost.setTag(COST_ITEM_TAG);
+    cost.setEnabled(false);
+    menu.addItem(&cost);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     let pause = menu_item(mtm, &NSString::from_str(pause_title), Some(sel!(stop:)), &target);
     pause.setTag(PAUSE_ITEM_TAG);
@@ -314,7 +331,8 @@ fn menu_item(
 #[cfg(test)]
 mod tests {
     use super::{
-        Language, VOICES, language_for_tag, language_tag, update_title, voice_for_tag, voice_tag, voice_title,
+        Language, VOICES, cost_title, language_for_tag, language_tag, update_title, voice_for_tag, voice_tag,
+        voice_title,
     };
 
     #[test]
@@ -332,6 +350,11 @@ mod tests {
     fn the_pause_line_says_what_it_will_do() {
         assert_eq!(super::pause_titles(false), ("OpenSkyDrive is listening", "Pause Listening (Esc Esc)"));
         assert_eq!(super::pause_titles(true), ("OpenSkyDrive is paused", "Resume Listening (Esc Esc)"));
+    }
+
+    #[test]
+    fn the_cost_line_shows_the_summary() {
+        assert_eq!(cost_title("$0.042"), "API cost since start: $0.042");
     }
 
     #[test]

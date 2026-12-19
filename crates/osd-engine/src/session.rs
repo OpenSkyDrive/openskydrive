@@ -148,6 +148,19 @@ impl Session {
 
     /// Handles one message from the service: the messages to send back and the events for the app.
     pub fn incoming(&mut self, text: &str) -> (Vec<Value>, Vec<EngineEvent>) {
+        let (outgoing, mut events) = self.handle(text);
+        // Only a few events carry usage; the check keeps large audio messages from being
+        // parsed a second time.
+        if text.contains("\"usage\"")
+            && let Ok(event) = serde_json::from_str::<Value>(text)
+            && let Some(usage) = crate::cost::from_realtime_event(&event)
+        {
+            events.push(EngineEvent::Usage(usage));
+        }
+        (outgoing, events)
+    }
+
+    fn handle(&mut self, text: &str) -> (Vec<Value>, Vec<EngineEvent>) {
         let Some(event) = protocol::parse_server_event(text) else {
             return (Vec::new(), Vec::new());
         };

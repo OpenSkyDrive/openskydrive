@@ -4,6 +4,7 @@
 //! [`session::Session`] holds the protocol logic with no I/O, so it is tested directly.
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
+pub mod cost;
 pub mod instructions;
 pub mod key_check;
 pub mod language;
@@ -127,6 +128,8 @@ pub enum EngineEvent {
         /// True when another reply has already been requested, so the model is not idle.
         is_followup_requested: bool,
     },
+    /// The service reported the tokens one request used.
+    Usage(cost::Usage),
     /// The service reported a problem. The session continues.
     Error(String),
 }

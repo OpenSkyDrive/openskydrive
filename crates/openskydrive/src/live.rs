@@ -294,9 +294,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
     spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
 
+    // The cost of the API use since the app started, shown in the menu.
+    let meter = Arc::new(osd_engine::cost::Meter::default());
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
         model: options.locator_model.trim().to_owned(),
+        meter: Arc::clone(&meter),
         client: LocateClient::new(),
         is_broken: AtomicBool::new(false),
         refusals: AtomicU32::new(0),
@@ -370,6 +373,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         has_started: false,
         is_reply_active: false,
         is_reply_interrupted: false,
+        meter: Arc::clone(&meter),
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
@@ -441,6 +445,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 // The voice cannot change during a session, so a new one starts.
                 menu_shared.send(EngineInput::Renew);
             }),
+            cost: Box::new(move || meter.summary()),
             on_stop: Box::new(move || {
                 // The conductor only stops when the process exits.
                 let _ = signals.send(Signal::StopKey);
@@ -840,6 +845,8 @@ struct Conductor {
     /// True from an interruption until the interrupted reply has ended. Batches that begin
     /// in between belong to that reply and must not run.
     is_reply_interrupted: bool,
+    /// Where the cost of the API use is added up.
+    meter: Arc<osd_engine::cost::Meter>,
 }
 
 impl Conductor {
@@ -946,6 +953,7 @@ impl Conductor {
                     }
                 }
                 EngineEvent::AssistantText(text) => spoken.push_str(&text),
+                EngineEvent::Usage(usage) => self.meter.add(&self.options.model, &usage),
                 EngineEvent::UserText { item_id, text } => {
                     session_log::record("you", text.trim());
                     let step = self.gate.on_transcript(&item_id, &text);
@@ -1168,6 +1176,8 @@ fn lock_spoken(spoken: &Mutex<Spoken>) -> std::sync::MutexGuard<'_, Spoken> {
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
     model: String,
+    /// Where the cost of each lookup is added up.
+    meter: Arc<osd_engine::cost::Meter>,
     /// Kept for the whole session, so only the first lookup opens a connection.
     client: LocateClient,
     /// Set once the service has refused the model or the key, so it is not asked again.
@@ -1370,8 +1380,11 @@ impl Worker {
         let (sender, receiver) = mpsc::channel();
         let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
         let (model, wanted) = (locator.model.clone(), targets.to_vec());
+        let meter = Arc::clone(&locator.meter);
         std::thread::spawn(move || {
-            let result = client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted);
+            let on_usage = |usage: &osd_engine::cost::Usage| meter.add(&model, usage);
+            let result =
+                client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted, &on_usage);
             // The receiver is gone when the lookup was abandoned.
             let _ = sender.send(result);
         });
