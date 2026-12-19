@@ -44,6 +44,11 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
+- **A softer cursor:** the wing's corners are rounded, the tip too, each as much as its
+  angle allows, with a softer shadow.
+- **Reasoning effort in the menu:** Backend Model offers GPT-6.3 Astra and GPT-6 Luna with
+  a slider below for the reasoning effort (low to max). Both apply at once, through
+  `session.update`, without a new session; `--backend-model` takes `MODEL:EFFORT`.
 - **GPT-6.3 Astra instead of GPT-6 Luna for the GPT-Live backend.** It costs about 80
   times as much per token ($8 in, $40 out per million); the menu's cost now also counts
   cache writes, which Astra bills at $10 per million. Finding things by description

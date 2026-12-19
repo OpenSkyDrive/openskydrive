@@ -232,7 +232,11 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let language = options.language.unwrap_or_else(crate::preferences::language);
     let voice = options.voice.clone().unwrap_or_else(|| crate::preferences::voice(language));
     let is_live = osd_engine::gpt_live::is_live_model(&options.model);
-    let backend_model = options.backend_model.clone().unwrap_or_else(crate::preferences::backend_model);
+    let backend_model =
+        options.backend_model.as_deref().map_or_else(crate::preferences::backend_model, |choice| {
+            let (model, effort) = osd_engine::gpt_live::split_backend(choice);
+            format!("{model}:{effort}")
+        });
     let live_video = options.live_video || crate::preferences::live_video();
     session_log::record(
         "start",
@@ -516,8 +520,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                         tracing::warn!(%error, "could not remember the backend model");
                     }
                     model.clone_into(&mut spoken.backend_model);
-                    // A new session, at the next quiet moment, starts with the new backend.
-                    shared.send(EngineInput::Renew);
+                    // The running session switches at once; later ones start with it.
+                    shared.send(EngineInput::Backend(model.to_owned()));
                 }
             }),
             cost: Box::new(move || meter.summary()),

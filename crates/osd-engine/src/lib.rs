@@ -59,6 +59,9 @@ pub enum EngineInput {
         /// Height in pixels.
         height: u32,
     },
+    /// With GPT-Live: hand the work on the screen to this backend from now on, as `MODEL` or
+    /// `MODEL:EFFORT`, without a new session. Later sessions take it from the app.
+    Backend(String),
     /// A short update for the voice model to say aloud while the work goes on (`say`).
     Commentary(String),
     /// Typed text from the person, used instead of speech.

@@ -140,7 +140,8 @@ impl Session {
             EngineInput::Renew
             | EngineInput::Suspend
             | EngineInput::Commentary(_)
-            | EngineInput::VideoFrame { .. } => Vec::new(),
+            | EngineInput::VideoFrame { .. }
+            | EngineInput::Backend(_) => Vec::new(),
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;

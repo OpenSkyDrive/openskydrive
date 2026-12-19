@@ -126,12 +126,13 @@ impl CursorLayer {
         // A dark rim round the outside, under the facets' white edge: white then dark keeps
         // the wing readable on light and dark pages alike.
         wing.addSublayer(&rim(&cursor::wing_outline(), bounds));
-        wing.addSublayer(&facet(&long, bounds, LONG_FACET));
-        wing.addSublayer(&facet(&short, bounds, SHORT_FACET));
+        // Corners: the tip, then the long end and the notch, or the notch and the short end.
+        wing.addSublayer(&facet(&long, [TIP_RADIUS, END_RADIUS, NOTCH_RADIUS], bounds, LONG_FACET));
+        wing.addSublayer(&facet(&short, [TIP_RADIUS, NOTCH_RADIUS, END_RADIUS], bounds, SHORT_FACET));
         // A soft dark edge keeps the wing readable on white pages and bright pictures.
         wing.setShadowColor(Some(&color(BLACK, 1.0)));
-        wing.setShadowOpacity(0.45);
-        wing.setShadowRadius(2.5);
+        wing.setShadowOpacity(0.4);
+        wing.setShadowRadius(3.5);
         wing.setShadowOffset(CGSize::new(0.0, -1.0));
         let around_tip = || {
             let layer = CALayer::new();
@@ -535,45 +536,92 @@ fn without_actions(change: impl FnOnce()) {
     CATransaction::commit();
 }
 
-/// One facet of the wing, from corners in the unit box.
-fn facet(corners: &[cursor::WingPoint; 3], bounds: CGRect, fill: (u8, u8, u8)) -> Retained<CAShapeLayer> {
+/// How round the wing's corners are, in points, before [`fitting_radius`] limits them to
+/// what each corner allows. The tip is clearly rounded, so it looks soft rather than cut off
+/// while it still points where the assistant acts; the far ends are rounder still.
+const TIP_RADIUS: CGFloat = 5.0;
+const END_RADIUS: CGFloat = 6.5;
+const NOTCH_RADIUS: CGFloat = 3.0;
+
+/// A closed path through `corners` (in the unit box) with each corner rounded by its radius.
+/// The arcs stay inside the corners, so the shape keeps its size and its tip its direction.
+fn rounded_path(corners: &[cursor::WingPoint], radii: &[CGFloat]) -> CFRetained<CGMutablePath> {
+    let points: Vec<(CGFloat, CGFloat)> =
+        corners.iter().map(|(x, y)| (x * WING_WIDTH, y * WING_WIDTH)).collect();
+    let count = points.len();
     let path = CGMutablePath::new();
-    for (index, (x, y)) in corners.iter().enumerate() {
-        let (x, y) = (x * WING_WIDTH, y * WING_WIDTH);
-        // SAFETY: `path` is valid, a null transform is allowed, and the corners are constants.
-        unsafe {
-            if index == 0 {
-                CGMutablePath::move_to_point(Some(&path), std::ptr::null(), x, y);
-            } else {
-                CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), x, y);
-            }
+    // Start halfway along the last edge, so every corner, the first included, gets its arc.
+    let (last, first) = (points[count - 1], points[0]);
+    // SAFETY: `path` is valid, a null transform is allowed, and every point is finite.
+    unsafe {
+        CGMutablePath::move_to_point(
+            Some(&path),
+            std::ptr::null(),
+            (last.0 + first.0) / 2.0,
+            (last.1 + first.1) / 2.0,
+        );
+        for index in 0..count {
+            let (previous, corner, next) =
+                (points[(index + count - 1) % count], points[index], points[(index + 1) % count]);
+            let radius = fitting_radius(previous, corner, next, radii.get(index).copied().unwrap_or(0.0));
+            CGMutablePath::add_arc_to_point(
+                Some(&path),
+                std::ptr::null(),
+                corner.0,
+                corner.1,
+                next.0,
+                next.1,
+                radius,
+            );
         }
     }
     CGMutablePath::close_subpath(Some(&path));
+    path
+}
+
+/// The largest radius up to `wanted` whose arc at `corner` fits on its two edges: the arc
+/// touches each edge at `radius / tan(angle / 2)` from the corner, which at a sharp corner
+/// can be longer than the edge, and the curve would then overshoot into a spike. Each arc
+/// may use at most half of either edge, leaving the other half to the next corner.
+fn fitting_radius(
+    previous: (CGFloat, CGFloat),
+    corner: (CGFloat, CGFloat),
+    next: (CGFloat, CGFloat),
+    wanted: CGFloat,
+) -> CGFloat {
+    let (a, b) = ((previous.0 - corner.0, previous.1 - corner.1), (next.0 - corner.0, next.1 - corner.1));
+    let (length_a, length_b) = (a.0.hypot(a.1), b.0.hypot(b.1));
+    if length_a <= 0.0 || length_b <= 0.0 || wanted <= 0.0 {
+        return 0.0;
+    }
+    let cosine = ((a.0 * b.0 + a.1 * b.1) / (length_a * length_b)).clamp(-1.0, 1.0);
+    let half_tangent = (cosine.acos() / 2.0).tan();
+    let reach = length_a.min(length_b) / 2.0;
+    wanted.min(reach * half_tangent).max(0.0)
+}
+
+/// One facet of the wing, from corners in the unit box, with rounded corners.
+fn facet(
+    corners: &[cursor::WingPoint; 3],
+    radii: [CGFloat; 3],
+    bounds: CGRect,
+    fill: (u8, u8, u8),
+) -> Retained<CAShapeLayer> {
+    let path = rounded_path(corners, &radii);
     let layer = CAShapeLayer::new();
     layer.setFrame(bounds);
     layer.setPath(Some(&path));
     layer.setFillColor(Some(&color(fill, 1.0)));
     layer.setStrokeColor(Some(&color(WHITE, 0.9)));
     layer.setLineWidth(0.75);
+    // SAFETY: a constant string exported by QuartzCore.
+    unsafe { layer.setLineJoin(kCALineJoinRound) };
     layer
 }
 
 /// A dark line round the wing's outer edge, half of it hidden under the facets.
 fn rim(corners: &[cursor::WingPoint; 4], bounds: CGRect) -> Retained<CAShapeLayer> {
-    let path = CGMutablePath::new();
-    for (index, (x, y)) in corners.iter().enumerate() {
-        let (x, y) = (x * WING_WIDTH, y * WING_WIDTH);
-        // SAFETY: `path` is valid, a null transform is allowed, and the corners are constants.
-        unsafe {
-            if index == 0 {
-                CGMutablePath::move_to_point(Some(&path), std::ptr::null(), x, y);
-            } else {
-                CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), x, y);
-            }
-        }
-    }
-    CGMutablePath::close_subpath(Some(&path));
+    let path = rounded_path(corners, &[TIP_RADIUS, END_RADIUS, NOTCH_RADIUS, END_RADIUS]);
     let layer = CAShapeLayer::new();
     layer.setFrame(bounds);
     layer.setPath(Some(&path));

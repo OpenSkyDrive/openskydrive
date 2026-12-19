@@ -276,10 +276,11 @@ impl Screen {
 async fn create_session(
     config: &RealtimeConfig,
     backend_model: &str,
+    backend_effort: &str,
     offer: String,
 ) -> Result<(String, String), EngineError> {
     let body = json!({
-        "session": gpt_live::session_config(&config.model, &config.settings, backend_model, true),
+        "session": gpt_live::session_config(&config.model, &config.settings, backend_model, backend_effort, true),
         "transport": { "type": "webrtc", "sdp": offer },
     });
     let bearer = format!("Bearer {}", config.api_key.expose());
@@ -326,11 +327,7 @@ pub async fn run_session(
     const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
     const RENEWAL_GRACE: Duration = Duration::from_secs(4 * 60);
 
-    let backend_model = if config.backend_model.trim().is_empty() {
-        gpt_live::DEFAULT_BACKEND_MODEL.to_owned()
-    } else {
-        config.backend_model.trim().to_owned()
-    };
+    let (backend_model, backend_effort) = gpt_live::backend_of(&config);
 
     // The peer connection, with one Opus and one H.264 track going out.
     let mut media_engine = MediaEngine::default();
@@ -365,7 +362,7 @@ pub async fn run_session(
     let _ = tokio::time::timeout(GATHER_TIMEOUT, gathered_rx.recv()).await;
     let offer = peer.local_description().await.ok_or_else(|| connection("no local media description"))?.sdp;
 
-    let (session_id, answer) = create_session(&config, &backend_model, offer).await?;
+    let (session_id, answer) = create_session(&config, &backend_model, &backend_effort, offer).await?;
     peer.set_remote_description(RTCSessionDescription::answer(answer).map_err(connection)?)
         .await
         .map_err(connection)?;
@@ -560,11 +557,11 @@ mod tests {
             voice: "alloy".to_owned(),
             language: crate::Language::Italian,
         };
-        let session = gpt_live::session_config("gpt-live-1.2", &settings, "gpt-6.3-astra", true);
+        let session = gpt_live::session_config("gpt-live-1.2", &settings, "gpt-6.3-astra", "low", true);
         assert!(session["audio"].get("format").is_none());
         assert_eq!(session["audio"]["output"]["voice"], "alloy");
         assert!(session["instructions"].as_str().is_some_and(|text| text.contains("live video")));
-        let over_socket = gpt_live::session_config("gpt-live-1.2", &settings, "gpt-6.3-astra", false);
+        let over_socket = gpt_live::session_config("gpt-live-1.2", &settings, "gpt-6.3-astra", "low", false);
         assert_eq!(over_socket["audio"]["format"]["rate"], 24_000);
         assert!(over_socket["instructions"].as_str().is_some_and(|text| !text.contains("live video")));
     }

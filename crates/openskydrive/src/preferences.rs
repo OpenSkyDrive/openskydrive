@@ -88,13 +88,21 @@ pub fn save_live_video(is_on: bool) -> std::io::Result<()> {
     std::fs::write(directory.join(LIVE_VIDEO_FILE), if is_on { "on" } else { "off" })
 }
 
-/// The GPT-Live backend model: the one last chosen in the menu, else the default.
+/// The GPT-Live backend, as `MODEL:EFFORT`: the one last chosen in the menu, else the
+/// default. A model saved without an effort, by an earlier version, gets the default effort.
 pub fn backend_model() -> String {
+    use osd_engine::gpt_live::{
+        BACKEND_MODELS, DEFAULT_BACKEND_EFFORT, DEFAULT_BACKEND_MODEL, EFFORTS, split_backend,
+    };
     directory()
         .and_then(|directory| std::fs::read_to_string(directory.join(BACKEND_MODEL_FILE)).ok())
-        .map(|text| text.trim().to_owned())
-        .filter(|model| osd_engine::gpt_live::BACKEND_MODELS.iter().any(|(id, _)| id == model))
-        .unwrap_or_else(|| osd_engine::gpt_live::DEFAULT_BACKEND_MODEL.to_owned())
+        .and_then(|text| {
+            let (model, effort) = split_backend(&text);
+            let is_known =
+                BACKEND_MODELS.iter().any(|(known, _)| *known == model) && EFFORTS.contains(&effort);
+            is_known.then(|| format!("{model}:{effort}"))
+        })
+        .unwrap_or_else(|| format!("{DEFAULT_BACKEND_MODEL}:{DEFAULT_BACKEND_EFFORT}"))
 }
 
 /// Remembers the GPT-Live backend `model` for the next start.

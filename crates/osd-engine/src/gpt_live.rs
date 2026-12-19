@@ -35,9 +35,27 @@ const ENDPOINT: &str = "wss://api.openai.com/v1/live/sessions";
 /// The Responses model that does the work on the screen, unless another is chosen.
 pub const DEFAULT_BACKEND_MODEL: &str = "gpt-6.3-astra";
 
+/// The backend's reasoning effort, unless another is chosen: measured with the locator,
+/// "low" keeps clicks exact without being slow.
+pub const DEFAULT_BACKEND_EFFORT: &str = "low";
+
 /// The backend models offered in the menu, with their names there: the default first.
 pub const BACKEND_MODELS: [(&str, &str); 2] =
     [("gpt-6.3-astra", "GPT-6.3 Astra"), ("gpt-6-luna", "GPT-6 Luna")];
+
+/// The reasoning efforts offered in the menu, from the quickest to the most thorough. Both
+/// backend models accept all of them in the Responses API.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Splits a backend choice, `MODEL` or `MODEL:EFFORT`, into the model and the reasoning
+/// effort, [`DEFAULT_BACKEND_EFFORT`] when none is given.
+pub fn split_backend(choice: &str) -> (&str, &str) {
+    match choice.trim().split_once(':') {
+        Some((model, effort)) if !effort.trim().is_empty() => (model.trim(), effort.trim()),
+        Some((model, _)) => (model.trim(), DEFAULT_BACKEND_EFFORT),
+        None => (choice.trim(), DEFAULT_BACKEND_EFFORT),
+    }
+}
 
 /// How long the person must be quiet before what they said counts as one finished sentence.
 const SENTENCE_GAP: Duration = Duration::from_millis(900);
@@ -123,8 +141,16 @@ fn act_tool() -> Value {
 
 /// The first message over a WebSocket: the voice model, the voice, and the backend with its
 /// one tool.
-pub fn session_start(model: &str, settings: &SessionSettings, backend_model: &str) -> Value {
-    json!({ "type": "session.start", "session": session_config(model, settings, backend_model, false) })
+pub fn session_start(
+    model: &str,
+    settings: &SessionSettings,
+    backend_model: &str,
+    backend_effort: &str,
+) -> Value {
+    json!({
+        "type": "session.start",
+        "session": session_config(model, settings, backend_model, backend_effort, false),
+    })
 }
 
 /// The session's settings. With `over_webrtc`, audio travels on negotiated media tracks, so
@@ -133,6 +159,7 @@ pub fn session_config(
     model: &str,
     settings: &SessionSettings,
     backend_model: &str,
+    backend_effort: &str,
     over_webrtc: bool,
 ) -> Value {
     let audio = if over_webrtc {
@@ -156,8 +183,7 @@ pub fn session_config(
                     "tools": [act_tool()],
                     "tool_choice": "auto",
                     "parallel_tool_calls": false,
-                    // Measured with the locator: "low" keeps clicks exact without being slow.
-                    "reasoning": { "effort": "low" },
+                    "reasoning": { "effort": backend_effort },
                 },
             },
     })
@@ -331,6 +357,23 @@ impl LiveSession {
             EngineInput::Cancel => vec![instruction(
                 "The user just pressed stop. Stop speaking now and drop the task in progress. When the user speaks again, carry on normally.",
             )],
+            EngineInput::Backend(choice) => {
+                let (model, effort) = split_backend(&choice);
+                let model = if model.is_empty() { DEFAULT_BACKEND_MODEL } else { model };
+                // The meter prices the backend's tokens by this name from now on.
+                model.clone_into(&mut self.backend_model);
+                if !self.is_ready {
+                    return Vec::new();
+                }
+                // Only the backend changes; work already running finishes on the old one.
+                vec![json!({
+                    "type": "session.update",
+                    "session": { "delegation": { "type": "responses", "responses": {
+                        "model": model,
+                        "reasoning": { "effort": effort },
+                    } } },
+                })]
+            }
             EngineInput::Language(language) => {
                 if language == self.settings.language {
                     return Vec::new();
@@ -610,6 +653,14 @@ impl LiveSession {
     }
 }
 
+/// The backend model and its reasoning effort for a session: from `backend_model`, which may
+/// be `MODEL` or `MODEL:EFFORT`, else the defaults.
+pub fn backend_of(config: &RealtimeConfig) -> (String, String) {
+    let (model, effort) = split_backend(&config.backend_model);
+    let model = if model.is_empty() { DEFAULT_BACKEND_MODEL } else { model };
+    (model.to_owned(), effort.to_owned())
+}
+
 /// Runs one session and says why it ended, like [`crate::realtime::run_session`].
 ///
 /// # Errors
@@ -625,11 +676,7 @@ pub async fn run_session(
     const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
     const RENEWAL_GRACE: Duration = Duration::from_secs(4 * 60);
 
-    let backend_model = if config.backend_model.trim().is_empty() {
-        DEFAULT_BACKEND_MODEL.to_owned()
-    } else {
-        config.backend_model.trim().to_owned()
-    };
+    let (backend_model, backend_effort) = backend_of(&config);
     let mut request =
         ENDPOINT.into_client_request().map_err(|error| EngineError::Connection(error.to_string()))?;
     let key: &ApiKey = &config.api_key;
@@ -646,7 +693,7 @@ pub async fn run_session(
     let (mut writer, mut reader) = socket.split();
 
     let mut session = LiveSession::new(config.settings.clone(), &backend_model);
-    let start = session_start(&config.model, &config.settings, &backend_model);
+    let start = session_start(&config.model, &config.settings, &backend_model, &backend_effort);
     let send = |message: Value| Message::Text(message.to_string().into());
     trace("->", "session.start");
     tokio::time::timeout(SEND_TIMEOUT, writer.send(send(start)))
@@ -801,6 +848,10 @@ mod tests {
     #[test]
     fn the_default_backend_comes_first_in_the_menu() {
         assert_eq!(BACKEND_MODELS[0].0, DEFAULT_BACKEND_MODEL);
+        assert_eq!(EFFORTS[0], DEFAULT_BACKEND_EFFORT);
+        assert_eq!(split_backend("gpt-6-luna"), ("gpt-6-luna", "low"));
+        assert_eq!(split_backend("gpt-6-luna:"), ("gpt-6-luna", "low"));
+        assert_eq!(split_backend(" gpt-6.3-astra:medium "), ("gpt-6.3-astra", "medium"));
     }
 
     #[test]
@@ -811,7 +862,8 @@ mod tests {
 
     #[test]
     fn the_start_message_sets_voice_format_and_the_backend_tool() {
-        let start = session_start("gpt-live-1.2", &settings(Language::Italian), DEFAULT_BACKEND_MODEL);
+        let start =
+            session_start("gpt-live-1.2", &settings(Language::Italian), DEFAULT_BACKEND_MODEL, "medium");
         assert_eq!(start["type"], "session.start");
         assert_eq!(start["session"]["model"], "gpt-live-1.2");
         assert_eq!(start["session"]["audio"]["output"]["voice"], "alloy");
@@ -819,6 +871,7 @@ mod tests {
         let delegation = &start["session"]["delegation"];
         assert_eq!(delegation["type"], "responses");
         assert_eq!(delegation["responses"]["model"], DEFAULT_BACKEND_MODEL);
+        assert_eq!(delegation["responses"]["reasoning"]["effort"], "medium");
         assert_eq!(delegation["responses"]["tools"][0]["name"], TOOL_NAME);
         let backend = delegation["responses"]["instructions"].as_str().expect("instructions");
         assert!(backend.starts_with("COMMANDS"));
@@ -1081,6 +1134,21 @@ mod tests {
                 .is_some_and(|text| text.contains("Speak English"))
         );
         assert!(session.outgoing(EngineInput::Language(Language::English)).is_empty());
+    }
+
+    #[test]
+    fn a_new_backend_is_set_without_a_new_session() {
+        let (mut session, now) = started();
+        let messages = session.outgoing(EngineInput::Backend("gpt-6-luna:medium".to_owned()));
+        assert_eq!(messages[0]["type"], "session.update");
+        let responses = &messages[0]["session"]["delegation"]["responses"];
+        assert_eq!(responses["model"], "gpt-6-luna");
+        assert_eq!(responses["reasoning"]["effort"], "medium");
+        let done = json!({"type":"response.completed","response":{"id":"r","usage":{"input_tokens":10,"output_tokens":1}}});
+        let (_, events) = session.incoming(&backend(&done), now);
+        assert!(
+            matches!(&events[..], [EngineEvent::Usage { model: Some(model), .. }] if model == "gpt-6-luna")
+        );
     }
 
     #[test]

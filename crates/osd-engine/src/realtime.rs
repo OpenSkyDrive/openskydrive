@@ -51,8 +51,8 @@ pub struct RealtimeConfig {
     pub model: String,
     /// Instructions and voice.
     pub settings: SessionSettings,
-    /// With a GPT-Live model, the Responses model it hands the work on the screen to.
-    /// Unused with a realtime model.
+    /// With a GPT-Live model, the Responses model it hands the work on the screen to, as
+    /// `MODEL` or `MODEL:EFFORT` with its reasoning effort. Unused with a realtime model.
     pub backend_model: String,
     /// End the session after this long, so the caller can start a fresh one before the
     /// service's own limit cuts it off mid-sentence. `None` means no limit.

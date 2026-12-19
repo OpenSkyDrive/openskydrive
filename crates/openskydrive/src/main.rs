@@ -161,9 +161,10 @@ struct StartOptions {
     /// in the menu bar (Live Video) is used, else off.
     #[arg(long)]
     live_video: bool,
-    /// With a GPT-Live model: the Responses model that works on the screen for it, such as
-    /// `gpt-6.3-astra` or `gpt-6-luna`. Without it, the one last chosen in the menu bar is
-    /// used, else `gpt-6.3-astra`. It can be changed from the menu bar.
+    /// With a GPT-Live model: the Responses model that works on the screen for it, with its
+    /// reasoning effort after a colon, such as `gpt-6.3-astra:medium` or `gpt-6-luna` (effort
+    /// `low`). Without it, the one last chosen in the menu bar is used, else
+    /// `gpt-6.3-astra:low`. It can be changed from the menu bar.
     #[arg(long)]
     backend_model: Option<String>,
     /// The voice the model speaks with at start, such as `marin` or `alloy`. Without it, the
