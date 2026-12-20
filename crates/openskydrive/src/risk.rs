@@ -2,9 +2,10 @@
 //! enrolling, subscribing, sending, deleting, transferring money, donating. Pure: it looks at
 //! the words on what is about to be clicked and at key combinations, nothing else.
 //!
-//! The words are English only. A label in another language is not recognised, and a harmless
-//! button with one of these words ("Send feedback") asks for approval too: a false alarm costs
-//! a click, a missed one could cost money or data.
+//! The words are English and Italian, both always checked, whatever language the session
+//! speaks: a page or an app can be in either. A label in another language is not recognised,
+//! and a harmless button with one of these words ("Send feedback", "Gestisci abbonamento")
+//! asks for approval too: a false alarm costs a click, a missed one could cost money or data.
 
 use osd_command::{Key, KeyChord, Modifiers, NamedKey};
 
@@ -87,6 +88,81 @@ const RISKY_WORDS: [(&str, Risk); 34] = [
     ("tweet", Risk::Send),
 ];
 
+/// Italian words that make a label risky, with the risk they mean: the imperative a button
+/// shows ("Paga", "Invia", "Elimina"), the infinitive some use ("Pagare"), and the nouns of
+/// "Procedi al pagamento", "Concludi l'ordine" or "Sposta nel cestino". Like the English ones,
+/// only whole words: "Pagato" or "Inviato" is a state, not a step.
+const RISKY_WORDS_ITALIAN: [(&str, Risk); 66] = [
+    ("paga", Risk::Pay),
+    ("pagare", Risk::Pay),
+    ("pagamento", Risk::Pay),
+    ("pagamenti", Risk::Pay),
+    ("acquista", Risk::Buy),
+    ("acquistare", Risk::Buy),
+    ("acquisto", Risk::Buy),
+    ("acquisti", Risk::Buy),
+    ("compra", Risk::Buy),
+    ("comprare", Risk::Buy),
+    ("ordina", Risk::Buy),
+    ("ordinare", Risk::Buy),
+    ("ordine", Risk::Buy),
+    ("ordini", Risk::Buy),
+    ("cassa", Risk::Buy),
+    ("prenota", Risk::Buy),
+    ("prenotare", Risk::Buy),
+    ("prenotazione", Risk::Buy),
+    ("noleggia", Risk::Buy),
+    ("iscriviti", Risk::Enroll),
+    ("iscriversi", Risk::Enroll),
+    ("iscrizione", Risk::Enroll),
+    ("abbonati", Risk::Subscribe),
+    ("abbonarsi", Risk::Subscribe),
+    ("abbonamento", Risk::Subscribe),
+    ("invia", Risk::Send),
+    ("inviare", Risk::Send),
+    ("inoltra", Risk::Send),
+    ("pubblica", Risk::Send),
+    ("pubblicare", Risk::Send),
+    ("elimina", Risk::Delete),
+    ("eliminare", Risk::Delete),
+    ("cancella", Risk::Delete),
+    ("cancellare", Risk::Delete),
+    ("rimuovi", Risk::Delete),
+    ("rimuovere", Risk::Delete),
+    ("cestino", Risk::Delete),
+    ("cestina", Risk::Delete),
+    ("scarta", Risk::Delete),
+    ("svuota", Risk::Delete),
+    ("trasferisci", Risk::Transfer),
+    ("trasferire", Risk::Transfer),
+    ("trasferimento", Risk::Transfer),
+    ("bonifico", Risk::Transfer),
+    ("bonifici", Risk::Transfer),
+    ("preleva", Risk::Transfer),
+    ("prelievo", Risk::Transfer),
+    ("dona", Risk::Donate),
+    ("donare", Risk::Donate),
+    ("donazione", Risk::Donate),
+    ("donazioni", Risk::Donate),
+    ("contribuisci", Risk::Donate),
+    // The forms with a pronoun joined on ("Compralo subito", "Eliminali") and the noun
+    // "Invio" that many forms show on their submit button.
+    ("compralo", Risk::Buy),
+    ("comprali", Risk::Buy),
+    ("acquistalo", Risk::Buy),
+    ("acquistali", Risk::Buy),
+    ("invialo", Risk::Send),
+    ("inviali", Risk::Send),
+    ("invio", Risk::Send),
+    ("spedisci", Risk::Send),
+    ("manda", Risk::Send),
+    ("eliminalo", Risk::Delete),
+    ("eliminali", Risk::Delete),
+    ("cancellalo", Risk::Delete),
+    ("cancellali", Risk::Delete),
+    ("sottoscrivi", Risk::Subscribe),
+];
+
 /// Chat apps in which Return in the message box sends it.
 const MESSAGING_APPS: [&str; 16] = [
     "com.apple.mobilesms",
@@ -134,18 +210,26 @@ fn has_price(label: &str) -> bool {
         .any(|pair| matches!(pair[0], '$' | '£' | '€' | '¥' | '₹') && pair[1].is_ascii_digit())
 }
 
-/// The risk a control's label carries, if any: one of [`RISKY_WORDS`] as a whole word,
-/// ignoring case ("Pay now", "Place order", "Move to Trash"; not "Repayment" or
-/// "Unsubscribe").
+/// The risk a control's label carries, if any: one of [`RISKY_WORDS`] or
+/// [`RISKY_WORDS_ITALIAN`] as a whole word, ignoring case ("Pay now", "Place order", "Move to
+/// Trash", "Paga ora", "Procedi all'acquisto"; not "Repayment", "Unsubscribe" or "Pagato").
 pub fn risk_in_label(label: &str) -> Option<Risk> {
     // A soft hyphen or zero-width space inside a word must not split it.
     let lower: String =
         label.chars().filter(|character| !is_invisible(*character)).collect::<String>().to_lowercase();
-    let words: Vec<&str> =
-        lower.split(|character: char| !character.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
-    let by_word = words
-        .iter()
-        .find_map(|word| RISKY_WORDS.iter().find(|(risky, _)| risky == word).map(|(_, risk)| *risk));
+    // The modifier letter apostrophe (U+02BC) counts as a letter, but in "lʼordine" it joins
+    // two words like an apostrophe.
+    let words: Vec<&str> = lower
+        .split(|character: char| !character.is_alphanumeric() || character == '\u{02BC}')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let by_word = words.iter().enumerate().find_map(|(index, word)| {
+        // "Ordina per" is the sort menu of nearly every Italian shop page, not an order.
+        if *word == "ordina" && words.get(index + 1) == Some(&"per") {
+            return None;
+        }
+        RISKY_WORDS.iter().chain(&RISKY_WORDS_ITALIAN).find(|(risky, _)| risky == word).map(|(_, risk)| *risk)
+    });
     // "Check out" is two words, neither risky alone.
     let is_check_out = words.windows(2).any(|pair| pair == ["check", "out"]);
     by_word.or_else(|| (is_check_out || has_price(&lower)).then_some(Risk::Buy))
@@ -310,9 +394,99 @@ mod tests {
     }
 
     #[test]
-    fn a_non_english_label_is_not_recognised() {
+    fn a_label_in_another_language_is_not_recognised() {
         assert_eq!(risk_in_label("支付"), None);
         assert_eq!(risk_in_label("Supprimer"), None);
+        assert_eq!(risk_in_label("Bezahlen"), None);
+    }
+
+    #[test]
+    fn every_italian_risky_word_is_recognised_with_its_risk() {
+        for (word, risk) in RISKY_WORDS_ITALIAN {
+            assert_eq!(risk_in_label(word), Some(risk), "{word}");
+            assert_eq!(risk_in_label(&word.to_uppercase()), Some(risk), "{word} upper");
+            assert_eq!(risk_in_label(&format!("Per favore {word} ora")), Some(risk), "{word} in a phrase");
+        }
+    }
+
+    #[test]
+    fn italian_buttons_ask_first() {
+        assert_eq!(risk_in_label("Paga ora"), Some(Risk::Pay));
+        assert_eq!(risk_in_label("Procedi al pagamento"), Some(Risk::Pay));
+        assert_eq!(risk_in_label("Procedi all'acquisto"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Acquista ora con 1-Click"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Concludi l\u{2019}ordine"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Vai alla cassa"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Prenota il tavolo"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Iscriviti al corso"), Some(Risk::Enroll));
+        assert_eq!(risk_in_label("Abbonati"), Some(Risk::Subscribe));
+        assert_eq!(risk_in_label("Invia"), Some(Risk::Send));
+        assert_eq!(risk_in_label("Inoltra messaggio"), Some(Risk::Send));
+        assert_eq!(risk_in_label("Pubblica post"), Some(Risk::Send));
+        assert_eq!(risk_in_label("Elimina account"), Some(Risk::Delete));
+        assert_eq!(risk_in_label("Sposta nel cestino"), Some(Risk::Delete));
+        assert_eq!(risk_in_label("Svuota il Cestino"), Some(Risk::Delete));
+        assert_eq!(risk_in_label("Esegui bonifico"), Some(Risk::Transfer));
+        assert_eq!(risk_in_label("Dona 5 €"), Some(Risk::Donate));
+    }
+
+    #[test]
+    fn harmless_italian_labels_with_a_risky_word_still_ask() {
+        // False alarms, accepted like "Send feedback": each costs a click.
+        assert_eq!(risk_in_label("Annulla iscrizione alla newsletter"), Some(Risk::Enroll));
+        assert_eq!(risk_in_label("Gestisci abbonamento"), Some(Risk::Subscribe));
+        // "Pubblica" is also an adjective; it asks on purpose, since "Pubblica" alone posts.
+        assert_eq!(risk_in_label("Chiave pubblica"), Some(Risk::Send));
+    }
+
+    #[test]
+    fn the_italian_sort_menu_does_not_ask_but_an_order_does() {
+        assert_eq!(risk_in_label("Ordina per"), None);
+        assert_eq!(risk_in_label("Ordina per: prezzo crescente"), None);
+        assert_eq!(risk_in_label("ORDINA PER DATA"), None);
+        assert_eq!(risk_in_label("Ordina"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Ordina ora"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Ordina per prezzo e paga"), Some(Risk::Pay));
+    }
+
+    #[test]
+    fn italian_forms_with_a_pronoun_and_other_verbs_ask() {
+        assert_eq!(risk_in_label("Compralo Subito"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Acquistalo"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Invialo"), Some(Risk::Send));
+        assert_eq!(risk_in_label("Eliminali"), Some(Risk::Delete));
+        assert_eq!(risk_in_label("Cancellalo"), Some(Risk::Delete));
+        assert_eq!(risk_in_label("Invio"), Some(Risk::Send));
+        assert_eq!(risk_in_label("Spedisci il pacco"), Some(Risk::Send));
+        assert_eq!(risk_in_label("Manda messaggio"), Some(Risk::Send));
+        assert_eq!(risk_in_label("Sottoscrivi il contratto"), Some(Risk::Subscribe));
+    }
+
+    #[test]
+    fn the_modifier_letter_apostrophe_splits_words() {
+        assert_eq!(risk_in_label("Concludi l\u{02BC}ordine"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Procedi all\u{02BC}acquisto"), Some(Risk::Buy));
+    }
+
+    #[test]
+    fn italian_states_and_longer_words_are_not_risky() {
+        for label in [
+            "Pagato",
+            "Inviato",
+            "Eliminati",
+            "Ordinato",
+            "Pagina successiva",
+            "Invito",
+            "Cassetta postale",
+            "Donatella",
+            "Indietro",
+            "Salva bozza",
+            "Ripaga",
+            "Reinvia",
+            "Pagàre",
+        ] {
+            assert_eq!(risk_in_label(label), None, "{label}");
+        }
     }
 
     #[test]
@@ -529,7 +703,8 @@ mod tests {
 
     #[test]
     fn every_risk_is_reachable_from_a_label() {
-        let found: Vec<Risk> = RISKY_WORDS.iter().map(|(_, risk)| *risk).collect();
+        let english: Vec<Risk> = RISKY_WORDS.iter().map(|(_, risk)| *risk).collect();
+        let italian: Vec<Risk> = RISKY_WORDS_ITALIAN.iter().map(|(_, risk)| *risk).collect();
         for risk in [
             Risk::Pay,
             Risk::Buy,
@@ -540,7 +715,8 @@ mod tests {
             Risk::Transfer,
             Risk::Donate,
         ] {
-            assert!(found.contains(&risk), "{risk:?}");
+            assert!(english.contains(&risk), "{risk:?} in English");
+            assert!(italian.contains(&risk), "{risk:?} in Italian");
         }
     }
 

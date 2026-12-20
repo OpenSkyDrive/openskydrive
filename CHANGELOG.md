@@ -112,6 +112,11 @@ the version and date.
 **The wake word says why it cannot hear:** with Dictation turned off, macOS refuses every recognition. The session now ends with a message saying to turn Dictation on (or, with `--talk-key`, carries on with the talk key only) instead of retrying silently, and a recogniser that keeps failing is retried less and less often, with the reason in the session log (#82).
 
 ### Security
+- **The confirm chip reads Italian too:** pay, buy, enroll, subscribe, send, delete,
+  transfer and donate steps are recognised by Italian words as well ("Paga ora",
+  "Procedi all'acquisto", "Invia", "Elimina", "Sposta nel cestino", "Esegui bonifico"),
+  always, whatever language the session speaks, so an Italian page asks before such a
+  click. (#112)
 - **API keys stay out of the session log** when the service reports an error in the middle
   of a session (#51, thanks @GDemay).
 - **Protected apps,** such as password managers, are recognised whatever the letter case of
