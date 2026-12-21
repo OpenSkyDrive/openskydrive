@@ -202,6 +202,31 @@ pub fn is_deleting_focus(role: &str) -> bool {
     !matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSecureTextField" | "AXSearchField")
 }
 
+/// Words that follow "Ordina per" in a sort menu ("Ordina per prezzo", "Ordina per data"):
+/// only these, or nothing at all, make "ordina" not an order.
+const SORT_CRITERIA_ITALIAN: [&str; 20] = [
+    "prezzo",
+    "prezzi",
+    "data",
+    "rilevanza",
+    "nome",
+    "popolarità",
+    "novità",
+    "valutazione",
+    "valutazioni",
+    "recensioni",
+    "sconto",
+    "sconti",
+    "marca",
+    "titolo",
+    "autore",
+    "distanza",
+    "dimensione",
+    "dimensioni",
+    "categoria",
+    "durata",
+];
+
 /// True for a price such as "$4.99" or "£20": a button showing one usually buys.
 fn has_price(label: &str) -> bool {
     let characters: Vec<char> = label.chars().collect();
@@ -224,9 +249,13 @@ pub fn risk_in_label(label: &str) -> Option<Risk> {
         .filter(|word| !word.is_empty())
         .collect();
     let by_word = words.iter().enumerate().find_map(|(index, word)| {
-        // "Ordina per" is the sort menu of nearly every Italian shop page, not an order.
+        // "Ordina per" alone, or followed by a sort criterion, is the sort menu of nearly every
+        // Italian shop page. "Ordina per il ritiro" or "Ordina per 12,50 €" still buys.
         if *word == "ordina" && words.get(index + 1) == Some(&"per") {
-            return None;
+            let next = words.get(index + 2);
+            if next.is_none_or(|next| SORT_CRITERIA_ITALIAN.contains(next)) {
+                return None;
+            }
         }
         RISKY_WORDS.iter().chain(&RISKY_WORDS_ITALIAN).find(|(risky, _)| risky == word).map(|(_, risk)| *risk)
     });
@@ -447,6 +476,14 @@ mod tests {
         assert_eq!(risk_in_label("Ordina"), Some(Risk::Buy));
         assert_eq!(risk_in_label("Ordina ora"), Some(Risk::Buy));
         assert_eq!(risk_in_label("Ordina per prezzo e paga"), Some(Risk::Pay));
+        assert_eq!(risk_in_label("Ordina per rilevanza"), None);
+        assert_eq!(risk_in_label("Ordina per popolarità"), None);
+        // On food and grocery sites the buying step starts the same way.
+        assert_eq!(risk_in_label("Ordina per il ritiro"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Ordina per la consegna"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Ordina per asporto"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Ordina per 12,50 €"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Ordina per me"), Some(Risk::Buy));
     }
 
     #[test]
