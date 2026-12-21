@@ -8,6 +8,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
+/// The model that writes down what the person says. The cost meter prices its usage by this
+/// name too, so the two cannot drift apart.
+pub const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
+
 /// The tokens one reply used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {
@@ -160,7 +164,7 @@ pub fn session_update(settings: &SessionSettings) -> Value {
             "audio": {
                 "input": {
                     "format": format,
-                    "transcription": { "model": "gpt-4o-mini-transcribe", "language": "en" },
+                    "transcription": { "model": TRANSCRIPTION_MODEL, "language": "en" },
                     // Filters room noise before speech detection sees it; "far_field" is the
                     // setting for a laptop or room microphone.
                     "noise_reduction": { "type": "far_field" },
