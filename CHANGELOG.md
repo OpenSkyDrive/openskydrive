@@ -20,6 +20,10 @@ the version and date.
   started, from the tokens each reply, transcription and lookup reports and OpenAI's list
   prices, with the month the prices were checked ("prices of 2026-12"). Use it cannot
   price is left out and marked with a `+`. (#105)
+- **Voice in the menu bar:** Voice picks one of the ten realtime voices. The change takes
+  effect in a new session started at the next quiet moment, with the recent conversation
+  carried over, since the voice cannot change within a session. The choice is remembered,
+  and `--voice` sets it at start. (#104)
 - Added apps through MCP (opt-in): `start --mcp-config FILE` starts the MCP servers a JSON file names, such as a Playwright browser that runs on its own, and offers the model only the tools the file lists. A call whose words read as risky, or to a tool the file marks `ask_first`, waits for a click on the confirmation chip. What a tool returns is marked as content, never instructions. Example: `examples/mcp-playwright.json`.
 - **Approval before risky steps:** a click on a control that pays, buys, orders, enrolls,
   subscribes, sends, deletes, transfers or donates, and the send and delete key

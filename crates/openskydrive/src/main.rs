@@ -31,6 +31,8 @@ mod task_words;
 mod toolbox;
 #[cfg(target_os = "macos")]
 mod tutor_setting;
+#[cfg(target_os = "macos")]
+mod voice_setting;
 mod waiting;
 
 use clap::{Parser, Subcommand};
@@ -64,6 +66,15 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
         Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Ok(seconds),
         _ => Err("expected a number of seconds, zero or more".to_owned()),
+    }
+}
+
+/// Parses a voice name: one of the realtime model's voices, written as the service spells it.
+fn parse_voice(text: &str) -> Result<String, String> {
+    if osd_engine::protocol::is_voice(text) {
+        Ok(text.to_owned())
+    } else {
+        Err(format!("expected one of: {}", osd_engine::protocol::VOICES.join(", ")))
     }
 }
 
@@ -153,9 +164,11 @@ struct StartOptions {
     /// The realtime model to talk to.
     #[arg(long, default_value = "gpt-realtime-2.1")]
     model: String,
-    /// The voice the model speaks with.
-    #[arg(long, default_value = "marin")]
-    voice: String,
+    /// The voice the model speaks with at start, such as `marin` or `cedar`. Without it, the
+    /// one last chosen in the menu bar is used, else `marin`. It can be changed from the menu
+    /// bar.
+    #[arg(long, value_parser = parse_voice)]
+    voice: Option<String>,
     /// Largest width in pixels of the pictures sent to the model.
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
@@ -445,6 +458,18 @@ mod tests {
             panic!("start --no-cursor should parse");
         };
         assert!(options.no_cursor);
+    }
+
+    #[test]
+    fn start_takes_only_a_known_voice() {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) =
+            parse_cli(&["start", "--voice", "cedar"])
+        else {
+            panic!("a known voice should parse");
+        };
+        assert_eq!(options.voice.as_deref(), Some("cedar"));
+        assert!(parse_cli(&["start", "--voice", "Marin"]).is_err());
+        assert!(parse_cli(&["start", "--voice", "nobody"]).is_err());
     }
 
     #[test]

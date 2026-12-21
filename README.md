@@ -114,9 +114,9 @@ Applications and opens it. The app then asks for two things, once:
    right page of System Settings for each.
 
 After that it is listening. Open OpenSkyDrive from Applications or Spotlight whenever you want
-it; `◉ OSD` in the menu bar pauses or quits it and shows an estimate of what the API use has
-cost since it started, and pressing Escape twice stops what it is doing and pauses listening
-until pressed again.
+it; `◉ OSD` in the menu bar pauses or quits it, chooses its voice and shows an estimate of what
+the API use has cost since it started, and pressing Escape twice stops what it is doing and pauses
+listening until pressed again.
 
 > Releases are not yet notarised by Apple. The command above works as it is; an app
 > downloaded in a browser is blocked by macOS until you allow it under System Settings >

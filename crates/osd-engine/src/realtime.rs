@@ -66,6 +66,8 @@ pub enum SessionEnd {
     ServerClosed,
     /// The configured session length was reached.
     TimeLimit,
+    /// The app asked for a new connection with [`EngineInput::Renew`].
+    Renewed,
 }
 
 /// Runs one session until `inputs` closes or the connection ends.
@@ -174,6 +176,7 @@ where
     tokio::pin!(time_limit, hard_limit, ready_deadline);
     let mut is_ready = false;
     let mut is_renewal_due = false;
+    let mut is_renewal_requested = false;
 
     let end = loop {
         let outgoing: Vec<Value> = tokio::select! {
@@ -186,6 +189,11 @@ where
                 return Err(EngineError::Connection("the service did not accept the session in time".to_owned()));
             }
             input = inputs.recv() => match input {
+                Some(EngineInput::Renew) => {
+                    is_renewal_due = true;
+                    is_renewal_requested = true;
+                    Vec::new()
+                }
                 Some(input) => session.outgoing(input),
                 None => break SessionEnd::InputsClosed,
             },
@@ -217,7 +225,7 @@ where
         // Renewing in the middle of a reply or a batch would cut it off, and a session that never
         // became ready must hit the setup deadline instead of triggering a zero-delay reconnect.
         if is_renewal_due && is_ready && !session.is_busy() {
-            break SessionEnd::TimeLimit;
+            break if is_renewal_requested { SessionEnd::Renewed } else { SessionEnd::TimeLimit };
         }
     };
     // Closing is a courtesy; the session is over either way.
@@ -371,6 +379,19 @@ mod tests {
         )
         .await;
         assert_eq!(end.ok(), Some(SessionEnd::TimeLimit));
+
+        // A renewal the app asks for also waits until the session is ready.
+        let (mut socket, _) = FakeSocket::new(vec![
+            Message::Text(r#"{"type":"session.created"}"#.into()),
+            Message::Text(r#"{"type":"session.updated"}"#.into()),
+        ]);
+        socket.stall_close = true;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(EngineInput::Renew).expect("open channel");
+        let mut on_event = |_| true;
+        let end =
+            drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
+        assert_eq!(end.ok(), Some(SessionEnd::Renewed));
     }
 
     #[tokio::test]
