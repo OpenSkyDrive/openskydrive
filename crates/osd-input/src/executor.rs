@@ -156,7 +156,9 @@ impl<S: EventSink> Executor<S> {
             | Command::OpenAddress(_)
             | Command::Element { .. }
             | Command::Wait { .. }
+            | Command::Watch { .. }
             | Command::Window(_)
+            | Command::Display(_)
             | Command::Find(_)
             | Command::Aimed { .. }
             | Command::Zoom(_)

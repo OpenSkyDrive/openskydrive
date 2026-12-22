@@ -2,6 +2,7 @@
 
 use crate::SAMPLE_RATE;
 use crate::instructions::TOOL_NAME;
+use crate::language::Language;
 use crate::reply_mode::ReplyMode;
 use crate::task_desk::{FINISH_TOOL, PLAN_TOOL, STEP_TOOL};
 use base64::Engine as _;
@@ -60,6 +61,8 @@ pub struct SessionSettings {
     pub instructions: String,
     /// The voice the model speaks with.
     pub voice: String,
+    /// The spoken and transcribed language for the session.
+    pub language: Language,
     /// The model answers in text instead of speech: for evaluations, never for a session.
     pub is_text_only: bool,
     /// Tools besides `act`, from apps the person added; empty unless they chose some.
@@ -150,6 +153,10 @@ pub fn session_update(settings: &SessionSettings) -> Value {
     tools.extend(settings.tools.iter().map(|tool| {
         json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters })
     }));
+    let transcription = match settings.language.transcription_code() {
+        Some(code) => json!({ "model": "gpt-4o-mini-transcribe", "language": code }),
+        None => json!({ "model": "gpt-4o-mini-transcribe" }),
+    };
     json!({
         "type": "session.update",
         "session": {
@@ -160,7 +167,7 @@ pub fn session_update(settings: &SessionSettings) -> Value {
             "audio": {
                 "input": {
                     "format": format,
-                    "transcription": { "model": "gpt-4o-mini-transcribe", "language": "en" },
+                    "transcription": transcription,
                     // Filters room noise before speech detection sees it; "far_field" is the
                     // setting for a laptop or room microphone.
                     "noise_reduction": { "type": "far_field" },
@@ -222,6 +229,25 @@ pub fn picture_item(item_id: &str, jpeg: &[u8]) -> Value {
             "content": [
                 { "type": "input_text", "text": "Current screen:" },
                 { "type": "input_image", "image_url": url, "detail": "high" },
+            ],
+        },
+    })
+}
+
+/// Adds one low-detail intermediate `watch` snapshot to the conversation with its elapsed
+/// timestamp so the model can see motion or progress before the final full picture.
+pub fn watch_frame_item(item_id: &str, elapsed_ms: u64, jpeg: &[u8]) -> Value {
+    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg));
+    let label = format!("Watch frame at {:.1}s:", elapsed_ms as f64 / 1000.0);
+    json!({
+        "type": "conversation.item.create",
+        "item": {
+            "id": item_id,
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": label },
+                { "type": "input_image", "image_url": url, "detail": "low" },
             ],
         },
     })
@@ -452,6 +478,7 @@ mod tests {
         let settings = SessionSettings {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
+            language: Language::English,
             tools: Vec::new(),
             is_text_only: false,
         };
@@ -462,10 +489,27 @@ mod tests {
     }
 
     #[test]
+    fn session_update_sets_or_omits_transcription_language() {
+        let french = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            language: Language::French,
+            tools: Vec::new(),
+            is_text_only: false,
+        };
+        assert_eq!(session_update(&french)["session"]["audio"]["input"]["transcription"]["language"], "fr");
+        let auto = SessionSettings { language: Language::Auto, ..french };
+        assert!(
+            session_update(&auto)["session"]["audio"]["input"]["transcription"].get("language").is_none()
+        );
+    }
+
+    #[test]
     fn session_update_declares_the_tool_and_formats() {
         let settings = SessionSettings {
             instructions: "hi".to_owned(),
             voice: "marin".to_owned(),
+            language: Language::English,
             tools: Vec::new(),
             is_text_only: false,
         };
@@ -481,6 +525,7 @@ mod tests {
         let settings = SessionSettings {
             instructions: "hi".to_owned(),
             voice: "marin".to_owned(),
+            language: Language::English,
             tools: Vec::new(),
             is_text_only: false,
         };
@@ -504,6 +549,10 @@ mod tests {
         let event = picture_item("pic_1", &[0xFF, 0xD8]);
         assert_eq!(event["item"]["id"], "pic_1");
         assert_eq!(event["item"]["content"][1]["image_url"], "data:image/jpeg;base64,/9g=");
+        let watch = watch_frame_item("osd_watch_1", 1500, &[0xFF, 0xD8]);
+        assert_eq!(watch["item"]["id"], "osd_watch_1");
+        assert_eq!(watch["item"]["content"][0]["text"], "Watch frame at 1.5s:");
+        assert_eq!(watch["item"]["content"][1]["detail"], "low");
     }
 
     #[test]
@@ -569,6 +618,7 @@ mod tests {
         let settings = SessionSettings {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
+            language: Language::English,
             tools: vec![tool],
             is_text_only: false,
         };
@@ -585,6 +635,7 @@ mod tests {
         let settings = SessionSettings {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
+            language: Language::English,
             tools: Vec::new(),
             is_text_only: true,
         };
@@ -610,6 +661,7 @@ mod tests {
         let settings = SessionSettings {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
+            language: Language::English,
             tools: Vec::new(),
             is_text_only: false,
         };

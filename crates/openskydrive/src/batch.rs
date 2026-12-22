@@ -80,19 +80,26 @@ pub fn loggable_error(error: &ParseError) -> String {
     }
 }
 
-/// `text` with anything that looks like an API key (a word starting `sk-`) masked. The
-/// service's error messages can quote part of a refused key.
+/// `text` with anything that looks like an API key (a word starting `sk-` or `AIza`) masked.
+/// Service error messages can quote part of a refused key.
 pub fn without_key(text: &str) -> String {
     text.split_inclusive(char::is_whitespace)
         .map(|word| {
-            let start = word
-                .match_indices("sk-")
-                .map(|(at, _)| at)
-                .find(|&at| at == 0 || !word[..at].ends_with(char::is_alphanumeric));
-            match start {
-                Some(at) => {
+            let mut found: Option<(usize, &str)> = None;
+            for prefix in ["sk-", "AIza"] {
+                if let Some(at) = word
+                    .match_indices(prefix)
+                    .map(|(at, _)| at)
+                    .find(|&at| at == 0 || !word[..at].ends_with(char::is_alphanumeric))
+                    && found.is_none_or(|(best, _)| at < best)
+                {
+                    found = Some((at, prefix));
+                }
+            }
+            match found {
+                Some((at, prefix)) => {
                     let end = word[at..].find(char::is_whitespace).map_or(word.len(), |len| at + len);
-                    format!("{}sk-…{}", &word[..at], &word[end..])
+                    format!("{}{prefix}…{}", &word[..at], &word[end..])
                 }
                 None => word.to_owned(),
             }
@@ -165,12 +172,30 @@ const PROTECTED_APPS: &[&str] = &[
     "org.keepassxc.",
 ];
 
-/// True when the frontmost app must not be controlled.
+/// Additional user-configured protected-app bundle-ID prefixes (from `config.json` and
+/// `--protect-app`), merged into all capture exclusion and input-refusal checks.
+static EXTRA_PROTECTED_APPS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Replaces the runtime list of user-configured protected-app bundle-ID prefixes.
+pub fn set_extra_protected_apps(apps: Vec<String>) {
+    *EXTRA_PROTECTED_APPS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = apps;
+}
+
+/// True when the frontmost app must not be controlled (built-in password managers plus any
+/// user-configured entries in `config.json` / `--protect-app`).
 pub fn is_protected_app(bundle_id: Option<&str>) -> bool {
+    let matches_prefix = |id: &str, prefix: &str| {
+        id.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
     bundle_id.is_some_and(|id| {
-        PROTECTED_APPS.iter().any(|prefix| {
-            id.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-        })
+        if PROTECTED_APPS.iter().any(|prefix| matches_prefix(id, prefix)) {
+            return true;
+        }
+        EXTRA_PROTECTED_APPS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|prefix| matches_prefix(id, prefix))
     })
 }
 
@@ -441,6 +466,10 @@ pub struct CallLog {
     last_read: Option<u64>,
     /// The thumbnail of the picture the model had when the call began.
     before: Vec<u8>,
+    /// Intermediate low-detail frames recorded by a `watch` command in this batch.
+    watch_frames: Vec<osd_engine::WatchFrame>,
+    /// The final full-resolution frame captured at the end of a `watch` command.
+    watch_final: Option<osd_capture::Frame>,
 }
 
 impl CallLog {
@@ -460,6 +489,22 @@ impl CallLog {
     /// `wait until changed` compares with.
     pub fn set_before(&mut self, thumbnail: &[u8]) {
         self.before = thumbnail.to_vec();
+    }
+
+    /// Stores the intermediate low-detail frames and final full frame from a `watch` command.
+    pub fn set_watch(&mut self, frames: Vec<osd_engine::WatchFrame>, final_frame: osd_capture::Frame) {
+        self.watch_frames = frames;
+        self.watch_final = Some(final_frame);
+    }
+
+    /// Takes any intermediate `watch` frames collected during this batch.
+    pub fn take_watch_frames(&mut self) -> Vec<osd_engine::WatchFrame> {
+        std::mem::take(&mut self.watch_frames)
+    }
+
+    /// Takes the final full-resolution frame captured at the end of a `watch`, if any.
+    pub fn take_watch_final(&mut self) -> Option<osd_capture::Frame> {
+        self.watch_final.take()
     }
 
     /// The thumbnail kept by [`CallLog::set_before`]; empty when there was none.
@@ -1407,5 +1452,24 @@ mod tests {
     fn multibyte_and_multiline_renewal_parts_are_joined_without_change() {
         let text = renewal_context(Some("é\n\"x\"".to_owned()), Some("日本\nline".to_owned())).expect("both");
         assert_eq!(text, "é\n\"x\"\n\n日本\nline");
+    }
+
+    #[test]
+    fn gemini_keys_are_also_masked_in_logs() {
+        assert_eq!(without_key("refused AIzaSyD1234567890abcdef"), "refused AIza…");
+        assert_eq!(without_key("bad \"AIzaSySecretKey\""), "bad \"AIza…");
+        assert_eq!(without_key("prefixAIzaNotAKey"), "prefixAIzaNotAKey");
+    }
+
+    #[test]
+    fn custom_protected_apps_are_excluded_from_pictures_and_input() {
+        assert!(is_protected_app(Some("com.apple.Passwords")));
+        assert!(!is_protected_app(Some("com.mybank.desktop")));
+        set_extra_protected_apps(vec!["com.mybank.".to_owned(), "org.acme.hr".to_owned()]);
+        assert!(is_protected_app(Some("com.mybank.desktop")));
+        assert!(is_protected_app(Some("COM.MYBANK.MAC")));
+        assert!(is_hidden_from_pictures("org.acme.hr"));
+        assert!(!is_protected_app(Some("com.apple.Safari")));
+        set_extra_protected_apps(Vec::new());
     }
 }

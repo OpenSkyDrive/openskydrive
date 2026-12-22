@@ -17,6 +17,7 @@ use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
+use crate::language_setting;
 use crate::reply_setting;
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
@@ -29,15 +30,19 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
 use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
-use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
+use osd_command::{AimedAction, Command, DisplayTarget, MoveTarget, Point, parse_line};
+use osd_engine::control_mode::{self, ControlMode, SharedControlMode};
+use osd_engine::engine::EngineConfig;
+use osd_engine::language::{self, Language, SharedLanguage};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
-use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
+use osd_engine::provider::Provider;
+use osd_engine::realtime::{ApiKey, SessionEnd};
 use osd_engine::reply_mode::{self, ReplyMode, SharedReplyMode};
 use osd_engine::task_desk::{Nudge, TaskDesk};
 use osd_engine::tutor_mode::{self, SharedTutorMode, TutorMode};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
-use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
+use osd_input::macos::{CgSink, display_geometry_for, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
 use osd_overlay::cursor::Signals as MoodSignals;
 use osd_overlay::{Mood, OverlayHandle};
@@ -156,6 +161,8 @@ enum Work {
         text: String,
         turn: u64,
     },
+    /// Switch the watched and controlled display to this `CGDirectDisplayID`.
+    SwitchDisplay(u32),
 }
 
 /// What the conductor reacts to.
@@ -180,6 +187,12 @@ enum Signal {
     WordsOverdue(String),
     /// The assistant went to sleep (`--wake-word`): stop talking and acting.
     Asleep,
+    /// The person picked a new language in the menu bar.
+    LanguageChanged(Language),
+    /// The person picked a different display in the menu bar.
+    DisplayChanged(u32),
+    /// The person toggled "Allow Mouse & Keyboard" in the menu bar.
+    ControlModeChanged(ControlMode),
     /// Something the session cannot go on without failed: stop everything, let go of
     /// every key and button, and end with this reason.
     Failed(String),
@@ -242,6 +255,16 @@ struct Shared {
     reply_mode: SharedReplyMode,
     /// How readily the model teaches on the board, as the menu or the model last set it.
     tutor_mode: SharedTutorMode,
+    /// Spoken and transcribed language, shared between the menu, conductor, and network thread.
+    language: SharedLanguage,
+    /// Mouse and keyboard control mode (`AllowInput` vs `ObserveOnly`).
+    control_mode: SharedControlMode,
+    /// `CGDirectDisplayID` currently watched and controlled.
+    active_display_id: AtomicU32,
+    /// Picture dimensions (`width`, `height`) of the currently watched display.
+    active_picture_size: Mutex<(u32, u32)>,
+    /// Whether live changes persist to the user's Application Support folder (false in tests).
+    persist_settings: bool,
 }
 
 impl Shared {
@@ -334,7 +357,9 @@ impl Shared {
 /// # Errors
 /// Returns an error when a permission, the API key, the screen or an audio device is missing.
 pub fn run(options: StartOptions) -> anyhow::Result<()> {
-    let api_key = load_api_key(&options.keychain_service, &options.keychain_account)?;
+    let provider = options.provider();
+    let service = options.resolved_keychain_service();
+    let api_key = load_api_key_for(provider, &service, &options.keychain_account)?;
     run_with_key(options, api_key)
 }
 
@@ -370,6 +395,7 @@ fn exit_process(status: i32) -> ! {
 pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
     runner::remember_usable_area(mtm);
+    batch::set_extra_protected_apps(options.protect_app.clone());
     if !osd_capture::macos::has_capture_permission() {
         anyhow::bail!("Screen Recording permission is missing; run `openskydrive doctor --request`");
     }
@@ -398,27 +424,55 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         None
     };
 
-    let bounds = CGDisplay::main().bounds();
+    let displays = osd_capture::macos::list_displays();
+    let initial_display = match options.display.as_deref() {
+        Some(selector) => *osd_capture::display::resolve_display(&displays, selector)
+            .with_context(|| format!("unknown display `{selector}`; run `openskydrive displays`"))?,
+        None => displays
+            .iter()
+            .find(|display| display.is_main)
+            .or_else(|| displays.first())
+            .copied()
+            .unwrap_or_else(|| {
+                let bounds = CGDisplay::main().bounds();
+                osd_capture::display::DisplayInfo {
+                    id: CGDisplay::main().id,
+                    index: 1,
+                    is_main: true,
+                    x: bounds.origin.x,
+                    y: bounds.origin.y,
+                    width: bounds.size.width,
+                    height: bounds.size.height,
+                }
+            }),
+    };
     let (width, height) =
-        osd_capture::picture_size(bounds.size.width, bounds.size.height, options.picture_width);
+        osd_capture::picture_size(initial_display.width, initial_display.height, options.picture_width);
     if !options.no_log {
         match session_log::start() {
             Ok(path) => tracing::info!(path = %path.display(), "session log"),
             Err(error) => tracing::warn!(%error, "no session log will be written"),
         }
     }
+    let provider = options.provider();
+    let model_name = options.resolved_model();
+    let voice_name = options.resolved_voice();
+    let locator_model = options.resolved_locator_model();
+    let lesson_model = options.resolved_lesson_model();
     session_log::record(
         "start",
         &format!(
-            "version {} model {} voice {} picture {width}x{height} audio {} wake word {}",
+            "version {} provider {} model {} voice {} display {} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
-            options.model,
-            options.voice,
+            provider.word(),
+            model_name,
+            voice_name,
+            initial_display.index,
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
         ),
     );
-    let geometry = main_display_geometry(f64::from(width), f64::from(height));
+    let geometry = display_geometry_for(initial_display.id, f64::from(width), f64::from(height));
     let sink = CgSink::new().context("cannot post input; run `openskydrive doctor --request`")?;
     let executor = Executor::new(sink, geometry, ExecutorConfig::default());
     let cancel = executor.cancel_flag();
@@ -427,7 +481,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let overlay = osd_overlay::install(mtm, geometry.points_per_pixel)
+    let overlay = osd_overlay::install_on_display(mtm, Some(initial_display.id), geometry.points_per_pixel)
         .context("there is no screen to draw the overlay on")?;
     if options.record {
         // Safe for the model's pictures: the capturer leaves this app's windows out.
@@ -477,9 +531,20 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             reply_setting::load()
         }),
         tutor_mode: SharedTutorMode::new(tutor_setting::load()),
+        language: SharedLanguage::new(options.language.unwrap_or_else(language_setting::load)),
+        control_mode: SharedControlMode::new(if options.observe_only {
+            ControlMode::ObserveOnly
+        } else {
+            ControlMode::AllowInput
+        }),
+        active_display_id: AtomicU32::new(initial_display.id),
+        active_picture_size: Mutex::new((width, height)),
+        persist_settings: true,
     });
     session_log::record("reply mode", shared.reply_mode.get().word());
     session_log::record("tutor mode", shared.tutor_mode.get().word());
+    session_log::record("language", shared.language.get().word());
+    session_log::record("control mode", shared.control_mode.get().word());
     let (signals, signal_queue) = mpsc::channel();
 
     let is_ready = Arc::new(AtomicBool::new(false));
@@ -502,9 +567,10 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 
     // The cost of the API use since the app started, shown in the menu.
     let meter = Arc::new(osd_engine::cost::Meter::default());
-    let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
+    let locator = (!locator_model.trim().is_empty()).then(|| Locator {
+        provider,
         api_key: api_key.clone(),
-        model: options.locator_model.trim().to_owned(),
+        model: locator_model.trim().to_owned(),
         meter: Arc::clone(&meter),
         client: LocateClient::new(),
         is_broken: AtomicBool::new(false),
@@ -523,9 +589,9 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         }
         None => (None, Vec::new()),
     };
-    let mut model_instructions = instructions::build(width, height, locator.is_some());
+    let mut instructions_suffix = String::new();
     if !tools.is_empty() {
-        model_instructions.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
+        instructions_suffix.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
     }
     // Always offered unless turned off: Stockfish is only looked for when the tool is used,
     // and without it the tool tells the model to choose moves itself.
@@ -542,15 +608,18 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             description,
             parameters,
         });
-        model_instructions.push_str(&osd_chess::instructions_note(opponents));
+        instructions_suffix.push_str(&osd_chess::instructions_note(opponents));
         std::cell::RefCell::new(osd_chess::ChessTool::with_stockfish())
     });
-    // After the added tools' note: this is the app's own tool.
+    // After the added tools' note: the app's own tools.
     tools.push(reply_mode::tool_spec());
+    tools.push(language::tool_spec());
+    tools.push(control_mode::tool_spec());
     // Lessons need the board to show them and a planner to write them.
-    let planner = (board.is_some() && !options.lesson_model.trim().is_empty()).then(|| tutor::Planner {
+    let planner = (board.is_some() && !lesson_model.trim().is_empty()).then(|| tutor::Planner {
+        provider,
         api_key: api_key.clone(),
-        model: options.lesson_model.trim().to_owned(),
+        model: lesson_model.trim().to_owned(),
         effort: Some(options.lesson_effort.clone()).filter(|effort| effort != "default"),
         meter: Arc::clone(&meter),
         client: LocateClient::new(),
@@ -564,7 +633,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         });
         // Only with the tool: a model told to teach on a board it cannot call would try anyway.
         // Without a planner there is no tutor mode section, so a default rule says when.
-        model_instructions
+        instructions_suffix
             .push_str(&instructions::board_notes(planner.is_some().then(|| shared.tutor_mode.get())));
     }
     if planner.is_some() {
@@ -579,20 +648,34 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // The mode the instructions were written for; a renewed session reuses them, so a later
     // change is told to it as a note.
     let instructed_tutor_mode = planner.is_some().then(|| shared.tutor_mode.get());
-    let config = RealtimeConfig {
-        api_key,
-        model: options.model.clone(),
-        settings: SessionSettings {
-            instructions: model_instructions,
-            voice: options.voice.clone(),
-            tools,
-            is_text_only: false,
-        },
-        max_session: (options.session_minutes > 0.0)
-            .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
+    let has_locator = locator.is_some();
+    let max_session = (options.session_minutes > 0.0)
+        .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0)));
+    let network_language = shared.language.clone();
+    let network_shared = Arc::clone(&shared);
+    let build_config = move || {
+        let language = network_language.get();
+        let (pic_w, pic_h) =
+            *network_shared.active_picture_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut model_instructions = instructions::build_for_language(pic_w, pic_h, has_locator, language);
+        model_instructions.push_str(&instructions::control_note(network_shared.control_mode.get()));
+        model_instructions.push_str(&instructions_suffix);
+        EngineConfig {
+            provider,
+            api_key: api_key.clone(),
+            model: model_name.clone(),
+            settings: SessionSettings {
+                instructions: model_instructions,
+                voice: voice_name.clone(),
+                language,
+                tools: tools.clone(),
+                is_text_only: false,
+            },
+            max_session,
+        }
     };
     spawn_network(
-        config,
+        build_config,
         shared.reply_mode.clone(),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
@@ -604,7 +687,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 
     let (work, work_queue) = mpsc::channel();
     let worker = Worker {
-        geometry,
+        geometry: std::cell::Cell::new(geometry),
         executor: Arc::clone(&executor),
         overlay,
         shared: Arc::clone(&shared),
@@ -634,7 +717,11 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
         let listener = wake_listener::WakeListener::start(
-            phrase,
+            wake_listener::WakeOptions {
+                phrase,
+                language: shared.language.get(),
+                is_talk_key_on: options.talk_key,
+            },
             Arc::clone(&shared),
             Arc::clone(&is_ready),
             work.clone(),
@@ -642,13 +729,13 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             // Without echo cancellation the microphone is muted while anything plays, so a
             // chime on waking would silence the first words of the request.
             audio.as_ref().filter(|audio| audio.is_echo_cancelled()).map(osd_audio::AudioIo::playback),
-            options.talk_key,
         )?;
         // Set once, here; nothing else sets it.
         let _ = listener_slot.set(listener);
     }
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
     let menu_executor = Arc::clone(&executor);
+    let initial_language = shared.language.get();
     let conductor = Conductor {
         shared,
         work,
@@ -658,7 +745,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         options,
         is_ready,
         call_turns: HashMap::new(),
-        gate: gate::Gate::default(),
+        gate: gate::Gate::new(initial_language),
         signals: signals.clone(),
         transcript: batch::Transcript::default(),
         has_started: false,
@@ -701,6 +788,17 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                     shared.is_cursor_wanted.store(is_shown, Ordering::SeqCst);
                 }
             }),
+            is_input_allowed: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || !shared.control_mode.is_observe_only()
+            }),
+            on_input_allowed: Box::new({
+                let signals = signals.clone();
+                move |is_allowed| {
+                    let mode = if is_allowed { ControlMode::AllowInput } else { ControlMode::ObserveOnly };
+                    let _ = signals.send(Signal::ControlModeChanged(mode));
+                }
+            }),
             is_paused: Box::new({
                 let shared = Arc::clone(&menu_shared);
                 move || shared.is_paused.load(Ordering::SeqCst)
@@ -732,6 +830,27 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             can_tutor,
+            language: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.language.get()
+            }),
+            on_language: Box::new({
+                let signals = signals.clone();
+                move |language| {
+                    let _ = signals.send(Signal::LanguageChanged(language));
+                }
+            }),
+            displays: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || (osd_capture::macos::list_displays(), shared.active_display_id.load(Ordering::SeqCst))
+            }),
+            on_display: Box::new({
+                let signals = signals.clone();
+                move |display_id| {
+                    let _ = signals.send(Signal::DisplayChanged(display_id));
+                }
+            }),
+            display_ids_at_open: std::cell::RefCell::new(Vec::new()),
             on_stop: Box::new({
                 let signals = signals.clone();
                 let shared = Arc::clone(&menu_shared);
@@ -799,16 +918,21 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 /// `security` tool, which the keychain already trusts to read an item made on the command
 /// line. When an item is named, the app's own key is never used in its place: a mistyped name
 /// must not start a session on another key.
-pub(crate) fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
-    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        let key = ApiKey::new(&key);
-        if !key.is_empty() {
-            return Ok(key);
+/// Reads the API key for `provider`. The environment comes first (including any fallback
+/// variable such as `GOOGLE_API_KEY` for Gemini). With the default item names, the key pasted
+/// into the app comes next, then the keychain item named by `service` and `account`.
+pub(crate) fn load_api_key_for(provider: Provider, service: &str, account: &str) -> anyhow::Result<ApiKey> {
+    for env_name in std::iter::once(provider.api_key_env()).chain(provider.fallback_api_key_env()) {
+        if let Ok(key) = std::env::var(env_name) {
+            let key = ApiKey::new(&key);
+            if !key.is_empty() {
+                return Ok(key);
+            }
         }
     }
     let is_default_item =
-        service == crate::DEFAULT_KEYCHAIN_SERVICE && account == crate::DEFAULT_KEYCHAIN_ACCOUNT;
-    if is_default_item && let Some(key) = crate::key_store::load() {
+        service == provider.default_keychain_service() && account == crate::DEFAULT_KEYCHAIN_ACCOUNT;
+    if is_default_item && let Some(key) = crate::key_store::load_for(provider) {
         return Ok(ApiKey::new(&key));
     }
     let output = Process::new("/usr/bin/security")
@@ -818,7 +942,9 @@ pub(crate) fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKe
     let key = ApiKey::new(&String::from_utf8_lossy(&output.stdout));
     if !output.status.success() || key.is_empty() {
         anyhow::bail!(
-            "no OpenAI API key: open the OpenSkyDrive app to set one up, set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
+            "no {} API key: open the OpenSkyDrive app to set one up, set {}, or store one in the keychain under service `{service}`, account `{account}`",
+            provider.title(),
+            provider.api_key_env()
         );
     }
     Ok(key)
@@ -1076,7 +1202,38 @@ fn switch_tutor_mode(shared: &Shared, mode: TutorMode, by: &str) -> bool {
     true
 }
 
+/// Sets the session language, at the request of `by`, and keeps the choice for the next
+/// launch. Returns true when it changed.
+fn switch_language(shared: &Shared, language: Language, by: &str) -> bool {
+    if !shared.language.set(language) {
+        return false;
+    }
+    session_log::record("language", &format!("{} by {by}", language.word()));
+    if shared.persist_settings
+        && let Err(error) = language_setting::save(|| shared.language.get())
+    {
+        tracing::warn!(%error, "the language could not be saved");
+    }
+    true
+}
+
 impl Conductor {
+    /// Carries out a `language` call and says what came of it, plus whether the language changed.
+    fn answer_language(&mut self, arguments: &str) -> (String, bool) {
+        match language::requested_language(arguments) {
+            None => (
+                "Not done: `language` must be one of `auto`, `en`, `fr`, `es`, `de`, `it`, `pt`, `nl`, `ja`, `ko`, `zh`."
+                    .to_owned(),
+                false,
+            ),
+            Some(lang) => {
+                let changed = switch_language(&self.shared, lang, "the model");
+                self.gate.set_language(lang);
+                (language::changed_note(lang), changed)
+            }
+        }
+    }
+
     /// Carries out a `tutor_mode` call and says what came of it, for the model.
     fn answer_tutor_mode(&self, arguments: &str) -> String {
         if self.instructed_tutor_mode.is_none() {
@@ -1106,6 +1263,40 @@ impl Conductor {
                 mode.note().to_owned()
             }
         }
+    }
+}
+
+/// Exhaustive safety gate for observe-only (hands-off) mode: only viewing, annotating,
+/// reading, inspecting, watching, zooming, display switching, grids, and waits are allowed.
+fn is_allowed_in_observe_only(command: &Command) -> bool {
+    match command {
+        Command::Draw(_)
+        | Command::Clear { .. }
+        | Command::Stop
+        | Command::Sleep { .. }
+        | Command::Wait { .. }
+        | Command::Watch { .. }
+        | Command::Zoom(_)
+        | Command::Inspect
+        | Command::Read
+        | Command::Find(_)
+        | Command::Display(_)
+        | Command::Grid { .. } => true,
+        Command::Move { .. }
+        | Command::Click { .. }
+        | Command::Drag { .. }
+        | Command::Scroll { .. }
+        | Command::Press(_)
+        | Command::Keys { .. }
+        | Command::Hold(_)
+        | Command::Release
+        | Command::Text(_)
+        | Command::Hotkey(_)
+        | Command::Open(_)
+        | Command::OpenAddress(_)
+        | Command::Window(_)
+        | Command::Element { .. }
+        | Command::Aimed { .. } => false,
     }
 }
 
@@ -1158,7 +1349,7 @@ fn spawn_screen_watch(
 /// time limit, a dropped network) a new one is started on the same channels; the process
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
-    config: RealtimeConfig,
+    build_config: impl Fn() -> EngineConfig + Send + 'static,
     reply_mode: SharedReplyMode,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
@@ -1195,13 +1386,14 @@ fn spawn_network(
             // ahead of the notice that it ended.
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
-            let result = runtime.block_on(osd_engine::realtime::run_session(
-                config.clone(),
+            let result = runtime.block_on(osd_engine::engine::run_session(
+                build_config(),
                 reply_mode.clone(),
                 &mut inputs,
                 &mut on_event,
             ));
-            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
+            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit | SessionEnd::Renewed));
+            let is_manual_renew = matches!(result, Ok(SessionEnd::Renewed));
             let reason = match result {
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
@@ -1209,6 +1401,7 @@ fn spawn_network(
                     stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
+                Ok(SessionEnd::Renewed) => "reconnecting with updated session settings".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 // A service message can quote part of a refused key.
                 Err(error) => batch::without_key(&error.to_string()),
@@ -1220,11 +1413,15 @@ fn spawn_network(
                 failures += 1;
             }
             // A session that never worked is a setup problem (a bad key, no network): retrying
-            // would only delay the message.
-            let delay = match (should_renew, is_planned, has_worked) {
-                (false, _, _) | (true, false, false) => None,
-                (true, true, _) => Some(Duration::ZERO),
-                (true, false, true) => batch::reconnect_delay(failures),
+            // would only delay the message. Manual renewals (language change) always reconnect.
+            let delay = if is_manual_renew {
+                Some(Duration::ZERO)
+            } else {
+                match (should_renew, is_planned, has_worked) {
+                    (false, _, _) | (true, false, false) => None,
+                    (true, true, _) => Some(Duration::ZERO),
+                    (true, false, true) => batch::reconnect_delay(failures),
+                }
             };
             let Some(delay) = delay else {
                 session_log::record("error", &format!("session failed: {reason}"));
@@ -1400,6 +1597,29 @@ impl Conductor {
                     self.set_reply_active(false);
                     // The sound in progress was cut off and cleared, so its end never comes.
                     self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    continue;
+                }
+                Signal::LanguageChanged(language) => {
+                    if switch_language(&self.shared, language, "the menu") {
+                        self.gate.set_language(language);
+                        self.shared.send(EngineInput::Context(language::changed_note(language)));
+                        self.shared.send(EngineInput::Renew);
+                    }
+                    continue;
+                }
+                Signal::DisplayChanged(display_id) => {
+                    self.send_work(Work::SwitchDisplay(display_id));
+                    continue;
+                }
+                Signal::ControlModeChanged(mode) => {
+                    if self.shared.control_mode.set(mode) {
+                        session_log::record("control mode", &format!("{} by the menu", mode.word()));
+                        if mode.is_observe_only() {
+                            self.shared.cancel.store(true, Ordering::SeqCst);
+                            (self.let_go)();
+                        }
+                        self.shared.send(EngineInput::Context(mode.note().to_owned()));
+                    }
                     continue;
                 }
                 Signal::WordsOverdue(item_id) => {
@@ -1628,6 +1848,7 @@ impl Conductor {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -1659,10 +1880,64 @@ impl Conductor {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
                     });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == control_mode::TOOL_NAME => {
+                    let _ = arguments;
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        if self.shared.control_mode.set(ControlMode::ObserveOnly) {
+                            session_log::record("control mode", "observe-only by the model");
+                            self.shared.cancel.store(true, Ordering::SeqCst);
+                            (self.let_go)();
+                        }
+                        ControlMode::ObserveOnly.note().to_owned()
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        watch_frames: Vec::new(),
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == language::TOOL_NAME => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let (report, changed) = if should_reply {
+                        self.answer_language(&arguments)
+                    } else {
+                        (format!("Not done: {}.", batch::INTERRUPTED), false)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        watch_frames: Vec::new(),
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                    if changed {
+                        self.shared.send(EngineInput::Renew);
+                    }
                 }
                 EngineEvent::ToolCall { call_id, name, arguments } if name == reply_mode::TOOL_NAME => {
                     had_call = true;
@@ -1680,6 +1955,7 @@ impl Conductor {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -1781,7 +2057,8 @@ impl Conductor {
                     return Ending::Failed(format!("the service rejected the session: {message}"));
                 }
                 EngineEvent::Usage(usage) => {
-                    self.meter.add(&self.options.model, &osd_engine::cost::Usage::Reply(usage));
+                    let model = self.options.resolved_model();
+                    self.meter.add(&model, &osd_engine::cost::Usage::Reply(usage));
                 }
                 EngineEvent::TranscriptionUsage(usage) => {
                     let model = osd_engine::cost::TRANSCRIPTION_MODEL;
@@ -2055,6 +2332,7 @@ fn print_line(speaker: &str, text: &str) {
 
 /// What `find` needs to ask a vision model where things are.
 struct Locator {
+    provider: Provider,
     api_key: osd_engine::realtime::ApiKey,
     model: String,
     /// Where the cost of each lookup is added up.
@@ -2073,7 +2351,7 @@ const MAX_REFUSALS: u32 = 3;
 /// Executes commands and takes pictures, one thing at a time.
 struct Worker {
     locator: Option<Locator>,
-    geometry: PictureGeometry,
+    geometry: std::cell::Cell<PictureGeometry>,
     executor: SharedExecutor,
     overlay: OverlayHandle,
     shared: Arc<Shared>,
@@ -2199,6 +2477,7 @@ impl Worker {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -2211,6 +2490,7 @@ impl Worker {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -2229,6 +2509,18 @@ impl Worker {
                     session_log::record("task", "news dropped: overtaken");
                 }
                 Work::Tell { text, .. } => self.shared.send(EngineInput::Announce(text)),
+                Work::SwitchDisplay(display_id) => {
+                    match self.switch_display_by_id(display_id, &mut capturer) {
+                        Ok(note) => {
+                            self.shared.send(EngineInput::Context(note));
+                            if let Some(frame) = self.capture(&mut capturer) {
+                                detector.remember(&frame);
+                                self.shared.send(EngineInput::Picture(frame.jpeg));
+                            }
+                        }
+                        Err(reason) => tracing::warn!(reason, "could not switch display from menu"),
+                    }
+                }
                 Work::Nudge(text) => {
                     // Sent even if the person has just started speaking: like any reply, its
                     // answer is paused or cut off for them by the gate.
@@ -2296,16 +2588,24 @@ impl Worker {
         heading: Option<String>,
     ) {
         release(&self.executor);
+        let watch_frames = log.take_watch_frames();
+        let watch_final = log.take_watch_final();
         let waited = Instant::now();
-        let mut picture = self.settled_picture(turn, capturer);
+        let mut picture = match watch_final {
+            Some(frame) if !self.is_stale(turn) => Some(frame),
+            _ => self.settled_picture(turn, capturer),
+        };
         let waited = waited.elapsed();
         // The person may have started speaking during the settle or the capture. Their words
         // decide what happens next, so the model must not start replying over them.
         let is_stale = self.is_stale(turn);
-        if is_stale {
+        let watch_frames = if is_stale {
             log.fail(batch::INTERRUPTED);
             picture = None;
-        }
+            Vec::new()
+        } else {
+            watch_frames
+        };
         // A click that changes nothing on screen has usually missed; the model is told, since
         // it otherwise goes on as if the click had worked.
         let is_unchanged = picture.as_ref().is_some_and(|frame| detector.shows_the_same(frame));
@@ -2314,8 +2614,8 @@ impl Worker {
             session_log::record("click", "the screen looks the same as before it");
         }
         let zoom = picture.as_ref().and(log.zoom()).and_then(|point| {
-            let region =
-                osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
+            let geometry = self.geometry.get();
+            let region = osd_capture::zoom_region(point.x, point.y, geometry.width, geometry.height);
             let frame = self.capture_zoom(capturer, region)?;
             log.set_zoom_note(batch::zoom_note(region));
             Some(frame.jpeg)
@@ -2345,6 +2645,7 @@ impl Worker {
         self.shared.send(EngineInput::CallResult {
             call_id,
             report,
+            watch_frames,
             picture: picture.map(|frame| {
                 detector.remember(&frame);
                 frame.jpeg
@@ -2397,15 +2698,23 @@ impl Worker {
         // The request runs on its own thread so that an interruption is noticed at once
         // instead of after the service answers.
         let (sender, receiver) = mpsc::channel();
-        let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
+        let (provider, client, api_key) = (locator.provider, locator.client.clone(), locator.api_key.clone());
         let (model, wanted) = (locator.model.clone(), targets.to_vec());
         let meter = Arc::clone(&locator.meter);
         std::thread::spawn(move || {
             let on_usage = |usage: &osd_engine::cost::TextUsage| {
                 meter.add(&model, &osd_engine::cost::Usage::Text(*usage))
             };
-            let result =
-                client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted, &on_usage);
+            let result = client.locate_for(
+                provider,
+                &api_key,
+                &model,
+                &frame.jpeg,
+                frame.width,
+                frame.height,
+                &wanted,
+                &on_usage,
+            );
             // The receiver is gone when the lookup was abandoned.
             let _ = sender.send(result);
         });
@@ -2602,6 +2911,9 @@ impl Worker {
     /// Runs a call to an added app's tool, after the person's click when it reads as risky
     /// or its app is set to ask first, and returns the report for the model.
     fn use_tool(&self, name: &str, arguments: &str, turn: u64) -> String {
+        if self.shared.control_mode.is_observe_only() {
+            return crate::toolbox::failure(ControlMode::REFUSED_RESULT);
+        }
         let Some(toolbox) = &self.toolbox else {
             return crate::toolbox::failure("no apps were added");
         };
@@ -2663,6 +2975,7 @@ impl Worker {
             self.shared.send(EngineInput::CallResult {
                 call_id: call_id.clone(),
                 report,
+                watch_frames: Vec::new(),
                 picture: None,
                 zoom: None,
                 should_reply: !self.is_stale(turn),
@@ -3209,9 +3522,14 @@ impl Worker {
             tracing::info!(app, "no picture taken while a protected app is frontmost");
             return None;
         }
-        self.exit_if_display_changed();
+        self.sync_display_if_changed(capturer);
         if capturer.is_none() {
-            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
+            let display_id = self.shared.active_display_id.load(Ordering::SeqCst);
+            match ScreenCapturer::for_display(
+                Some(display_id),
+                self.picture_width,
+                batch::is_hidden_from_pictures,
+            ) {
                 Ok(created) => *capturer = Some(created),
                 Err(error) => tracing::error!(%error, "screen capture is unavailable"),
             }
@@ -3240,11 +3558,12 @@ impl Worker {
             let mut executor = lock(&self.executor);
             // A step `act` would refuse anyway is refused before asking, and nothing is read
             // from a protected window to show on the chip.
-            runner::touched_places(&mut executor, command, self.geometry)
+            let geometry = self.geometry.get();
+            runner::touched_places(&mut executor, command, geometry)
                 .and_then(|places| runner::refuse_protected_window(&places))
                 .map_err(|error| error.to_string())?;
             let Some(found) =
-                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?
+                runner::risk_of(&mut executor, command, geometry).map_err(|error| error.to_string())?
             else {
                 return Ok(None);
             };
@@ -3310,8 +3629,8 @@ impl Worker {
                 executor.execute(&back).map_err(|error| error.to_string())?;
             }
             let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
-            let again =
-                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?;
+            let again = runner::risk_of(&mut executor, command, self.geometry.get())
+                .map_err(|error| error.to_string())?;
             (again, pointer)
         };
         // A key combination has no label to compare: the app it goes to must be the same.
@@ -3357,7 +3676,7 @@ impl Worker {
         if !log.is_untouched() {
             std::thread::sleep(SETTLE);
         }
-        let (fresh, now_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+        let (fresh, now_from) = runner::reading(self.geometry.get()).map_err(|error| error.to_string())?;
         // A sound during the reading pauses the assistant as it does between lines. A long
         // pause leaves time for the window to change under the place just read.
         let paused_for = self.wait_while_held(turn);
@@ -3396,7 +3715,7 @@ impl Worker {
             _ => {}
         }
         // The middle of the part on the picture, where `read` said it is.
-        let Some(middle) = runner::picture_middle(self.geometry, now.frame) else {
+        let Some(middle) = runner::picture_middle(self.geometry.get(), now.frame) else {
             return Err(format!("#{number} is no longer on the screen; use `read` again"));
         };
         let click = Command::Click { button: osd_command::MouseButton::Left, count: 1, at: Some(middle) };
@@ -3514,7 +3833,7 @@ impl Worker {
     /// for. The option is left out of the message, which may be logged.
     fn check_picked(&self, number: usize, menu: &osd_inspect::read::Ref, option: &str) -> Result<(), String> {
         std::thread::sleep(SETTLE);
-        let (fresh, _) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+        let (fresh, _) = runner::reading(self.geometry.get()).map_err(|error| error.to_string())?;
         // Found by place, not name: a menu named after its choice changes name with it.
         let Some(found) = osd_inspect::read::find_at(menu, &fresh.refs) else {
             return Err(format!(
@@ -3534,22 +3853,106 @@ impl Worker {
         }
     }
 
-    /// Ends the session if the main display is no longer the one the session was set up for.
-    /// Coordinates, the model's instructions and the picture size all depend on it, and
-    /// carrying on would put clicks in the wrong place.
-    fn exit_if_display_changed(&self) {
-        let bounds = CGDisplay::main().bounds();
-        let expected = self.geometry;
-        let is_same = (bounds.origin.x - expected.display_origin.x).abs() < 0.5
-            && (bounds.origin.y - expected.display_origin.y).abs() < 0.5
-            && (bounds.size.width - expected.width * expected.points_per_pixel).abs() < 1.0
-            && (bounds.size.height - expected.height * expected.points_per_pixel).abs() < 2.0;
-        if !is_same {
-            release(&self.executor);
-            session_log::record("error", "the main display changed");
-            tracing::error!("the main display changed; start a new session");
-            exit_on_failure("the main display changed, and positions on it would no longer be right");
+    /// Adapts geometry, capturer, and overlay dynamically when the active display's resolution
+    /// or topology changes (for example plugging/unplugging an external monitor), instead of
+    /// aborting the session.
+    fn sync_display_if_changed(&self, capturer: &mut Option<ScreenCapturer>) {
+        let active_id = self.shared.active_display_id.load(Ordering::SeqCst);
+        let displays = osd_capture::macos::list_displays();
+        let current = displays
+            .iter()
+            .find(|display| display.id == active_id)
+            .or_else(|| displays.iter().find(|display| display.is_main))
+            .or_else(|| displays.first())
+            .copied();
+        let Some(info) = current else { return };
+        let expected = self.geometry.get();
+        let is_same = info.id == active_id
+            && (info.x - expected.display_origin.x).abs() < 0.5
+            && (info.y - expected.display_origin.y).abs() < 0.5
+            && (info.width - expected.width * expected.points_per_pixel).abs() < 1.0
+            && (info.height - expected.height * expected.points_per_pixel).abs() < 2.0;
+        if !is_same && let Ok(note) = self.apply_display(info, capturer) {
+            self.shared.send(EngineInput::Context(note));
         }
+    }
+
+    /// Switches capture, input geometry, and overlay to `display_id`.
+    fn switch_display_by_id(
+        &self,
+        display_id: u32,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<String, String> {
+        let displays = osd_capture::macos::list_displays();
+        let info = displays
+            .iter()
+            .find(|display| display.id == display_id)
+            .copied()
+            .ok_or_else(|| "that display is no longer connected".to_owned())?;
+        self.apply_display(info, capturer)
+    }
+
+    /// Resolves and runs a `display` command (`list`, `main`, `next`, `front`, or `N`).
+    fn switch_display_target(
+        &self,
+        target: DisplayTarget,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<String, String> {
+        let displays = osd_capture::macos::list_displays();
+        let active_id = self.shared.active_display_id.load(Ordering::SeqCst);
+        if target == DisplayTarget::List {
+            return Ok(osd_capture::display::format_display_list(&displays, Some(active_id)));
+        }
+        let chosen = match target {
+            DisplayTarget::List => unreachable!(),
+            DisplayTarget::Main => osd_capture::display::resolve_display(&displays, "main").copied(),
+            DisplayTarget::Next => osd_capture::display::next_display(&displays, active_id).copied(),
+            DisplayTarget::Front => {
+                let frame = osd_inspect::macos::frontmost_window_frame()
+                    .ok_or_else(|| "could not read the frontmost window's position".to_owned())?;
+                let cx = frame.x + frame.width / 2.0;
+                let cy = frame.y + frame.height / 2.0;
+                osd_capture::display::display_containing_point(&displays, cx, cy).copied()
+            }
+            DisplayTarget::Index(index) => displays.iter().find(|display| display.index == index).copied(),
+        }
+        .ok_or_else(|| {
+            format!(
+                "no matching display found; connected displays:\n{}",
+                osd_capture::display::format_display_list(&displays, Some(active_id))
+            )
+        })?;
+        self.apply_display(chosen, capturer)
+    }
+
+    /// Applies a new active display to the capturer, input executor, overlay, and shared state.
+    fn apply_display(
+        &self,
+        info: osd_capture::display::DisplayInfo,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<String, String> {
+        let (width, height) = osd_capture::picture_size(info.width, info.height, self.picture_width);
+        let new_capturer =
+            ScreenCapturer::for_display(Some(info.id), self.picture_width, batch::is_hidden_from_pictures)
+                .map_err(|error| format!("could not capture {}: {error}", info.summary()))?;
+        let geometry = display_geometry_for(info.id, f64::from(width), f64::from(height));
+        *capturer = Some(new_capturer);
+        self.geometry.set(geometry);
+        lock(&self.executor).set_geometry(geometry);
+        self.overlay.set_display(info.id, geometry.points_per_pixel);
+        self.shared.active_display_id.store(info.id, Ordering::SeqCst);
+        *self.shared.active_picture_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (width, height);
+        // Controls and grids from the previous display no longer match these coordinates.
+        self.forget_refs();
+        *self.grids.borrow_mut() = osd_command::grid::Grids::default();
+        session_log::record("display", &format!("switched to {} (picture {width}x{height})", info.summary()));
+        Ok(format!(
+            "Now viewing {} (picture {width}x{height}; X 0..{}, Y 0..{}).",
+            info.summary(),
+            width.saturating_sub(1),
+            height.saturating_sub(1),
+        ))
     }
 
     fn run_line(&self, line: &str, turn: u64, log: &mut CallLog, capturer: &mut Option<ScreenCapturer>) {
@@ -3633,6 +4036,9 @@ impl Worker {
         log: &mut CallLog,
         capturer: &mut Option<ScreenCapturer>,
     ) -> Result<(), String> {
+        if self.shared.control_mode.is_observe_only() && !is_allowed_in_observe_only(command) {
+            return Err(ControlMode::REFUSED_RESULT.to_owned());
+        }
         if command.is_annotation() {
             self.overlay.apply(command.clone());
             return Ok(());
@@ -3695,6 +4101,9 @@ impl Worker {
         if let Command::Wait { condition, up_to_milliseconds } = command {
             return self.wait(condition, Duration::from_millis(*up_to_milliseconds), turn, log, capturer);
         }
+        if let Command::Watch { milliseconds } = command {
+            return self.watch(Duration::from_millis(*milliseconds), turn, log, capturer);
+        }
         if let Command::Window(action) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return Err(batch::INTERRUPTED.to_owned());
@@ -3705,20 +4114,26 @@ impl Worker {
             log.add_note(&runner::arrange_window(*action)?);
             return Ok(());
         }
+        if let Command::Display(target) = command {
+            let note = self.switch_display_target(*target, capturer)?;
+            log.add_note(&note);
+            return Ok(());
+        }
         if let Command::Grid { name, grid } = command {
             self.grids.borrow_mut().set(name, *grid).map_err(|error| error.to_string())?;
             log.add_note(&grid_note(name, grid));
             return Ok(());
         }
         if matches!(command, Command::Inspect) {
-            let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
+            let text = runner::inspect_text(self.geometry.get()).map_err(|error| error.to_string())?;
             log.add_note(&text);
             return Ok(());
         }
         if matches!(command, Command::Read) {
             // A failed read leaves no numbers behind that the model might take as current.
             self.refs.borrow_mut().1.clear();
-            let (reading, read_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+            let (reading, read_from) =
+                runner::reading(self.geometry.get()).map_err(|error| error.to_string())?;
             // First, so that no words of the page can stand before it.
             let note = format!("\n{READING_NOTICE}\n{}", reading.text);
             let kept = log.add_note(&note);
@@ -3767,6 +4182,102 @@ impl Worker {
         self.act(command, turn, log, Duration::ZERO)
     }
 
+    /// Carries out a `watch SECONDS` line: samples up to 4 frames across `duration`,
+    /// deduplicating unchanged low-detail intermediate snapshots locally and ending with a
+    /// full-resolution capture. Stops immediately on interruption, pause, or protected apps.
+    fn watch(
+        &self,
+        duration: Duration,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<(), String> {
+        let _executing = ExecutingGuard::new(&self.shared.is_executing);
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        let plan = osd_capture::watch::WatchPlan::new(duration);
+        let mut recorder = osd_capture::watch::WatchRecorder::new(log.before());
+        let started = Instant::now();
+        let mut held = Duration::ZERO;
+        let wait_until = |target: Duration, held: &mut Duration| -> Result<(), String> {
+            loop {
+                self.check_waiting(turn)?;
+                *held += self.wait_while_held(turn);
+                self.check_waiting(turn)?;
+                refuse_protected_app()?;
+                let elapsed = started.elapsed().saturating_sub(*held);
+                if elapsed >= target {
+                    return Ok(());
+                }
+                let remaining = target.saturating_sub(elapsed);
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+        };
+        for &offset in plan.intermediate_offsets() {
+            wait_until(offset, &mut held)?;
+            let elapsed = started.elapsed().saturating_sub(held);
+            if let Some(frame) =
+                self.capture_watch_frame(capturer, Some(osd_capture::watch::INTERMEDIATE_MAX_WIDTH))
+            {
+                recorder.record_intermediate(elapsed, frame);
+            }
+        }
+        wait_until(plan.final_offset(), &mut held)?;
+        let elapsed = started.elapsed().saturating_sub(held);
+        let final_frame = self
+            .capture_watch_frame(capturer, None)
+            .ok_or_else(|| "could not capture the screen at the end of watch".to_owned())?;
+        let outcome = recorder.finish(elapsed, final_frame);
+        if !outcome.final_frame.thumbnail.is_empty() {
+            log.set_before(&outcome.final_frame.thumbnail);
+        }
+        let frames: Vec<osd_engine::WatchFrame> = outcome
+            .intermediate
+            .into_iter()
+            .map(|sample| osd_engine::WatchFrame { jpeg: sample.jpeg, elapsed_ms: sample.elapsed_ms })
+            .collect();
+        session_log::record(
+            "watch",
+            &format!("{} low-detail frames over {:.1} s", frames.len(), elapsed.as_secs_f64()),
+        );
+        log.set_watch(frames, outcome.final_frame);
+        log.add_note(&outcome.note);
+        Ok(())
+    }
+
+    /// Captures one frame for `watch`: scaled down when `max_width` is `Some`, or full-size.
+    fn capture_watch_frame(
+        &self,
+        capturer: &mut Option<ScreenCapturer>,
+        max_width: Option<u32>,
+    ) -> Option<Frame> {
+        if capturer.is_none() {
+            let display_id = self.shared.active_display_id.load(Ordering::SeqCst);
+            match ScreenCapturer::for_display(
+                Some(display_id),
+                self.picture_width,
+                batch::is_hidden_from_pictures,
+            ) {
+                Ok(new) => *capturer = Some(new),
+                Err(error) => {
+                    tracing::warn!(%error, "could not start screen capturer for watch");
+                    return None;
+                }
+            }
+        }
+        let capturer = capturer.as_ref()?;
+        let result = match max_width {
+            Some(width) => capturer.capture_scaled(width),
+            None => capturer.capture(),
+        };
+        match result {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                tracing::warn!(%error, "watch capture failed");
+                None
+            }
+        }
+    }
+
     /// Carries out a `wait` line: looks at the screen or the front window's text again and
     /// again until what it waits for happens, or fails the line when it does not in time.
     /// Interrupted like any other line: a new turn, the person typing, or Esc Esc end it.
@@ -3783,13 +4294,14 @@ impl Worker {
         // A change is a change from the picture the model had, so one that the lines
         // before this one already caused counts. A region is compared from when this starts.
         let mut watch = waiting::Watch::new(condition, up_to, log.before());
+        let geometry = self.geometry.get();
         let region = match condition {
             osd_command::WaitCondition::Changed { region: Some((top_left, bottom_right)) } => {
                 Some(osd_capture::Region {
-                    left: top_left.x.min(self.geometry.width),
-                    top: top_left.y.min(self.geometry.height),
-                    right: bottom_right.x.min(self.geometry.width),
-                    bottom: bottom_right.y.min(self.geometry.height),
+                    left: top_left.x.min(geometry.width),
+                    top: top_left.y.min(geometry.height),
+                    right: bottom_right.x.min(geometry.width),
+                    bottom: bottom_right.y.min(geometry.height),
                 })
             }
             _ => None,
@@ -3948,7 +4460,7 @@ impl Worker {
         }
         // The frontmost app was checked already; this covers a protected window that is
         // visible behind or beside it.
-        runner::touched_places(&mut executor, command, self.geometry)
+        runner::touched_places(&mut executor, command, self.geometry.get())
             .and_then(|places| runner::refuse_protected_window(&places))
             .map_err(|error| error.to_string())?;
         if let Some(target) = cursor_target(command) {
@@ -4075,6 +4587,11 @@ mod tests {
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: SharedTutorMode::default(),
+            language: SharedLanguage::default(),
+            control_mode: SharedControlMode::default(),
+            active_display_id: AtomicU32::new(0),
+            active_picture_size: Mutex::new((1280, 800)),
+            persist_settings: false,
         }
     }
 
@@ -4083,6 +4600,49 @@ mod tests {
         let shared = test_shared();
         assert!(!shared.is_chess_game_going_on());
         assert!(shared.chess_nudge().is_none());
+    }
+
+    #[test]
+    fn observe_only_allows_only_non_input_observation_and_drawing_commands() {
+        for allowed in [
+            "rect 10,10,50,50 orange",
+            "clear",
+            "zoom 200,200",
+            "read",
+            "inspect",
+            "find search box",
+            "watch 3",
+            "wait until still",
+            "sleep 200",
+            "display next",
+            "grid board 10,10 100,100 8x8",
+            "stop",
+        ] {
+            let cmd = parse_line(allowed).expect("valid command");
+            assert!(is_allowed_in_observe_only(&cmd), "{allowed} should be allowed");
+        }
+        for refused in [
+            "move 10,10",
+            "click 10,10",
+            "drag 10,10 20,20",
+            "scroll 100",
+            "press return",
+            "press down x3",
+            "hold shift",
+            "release",
+            "text hello",
+            "hotkey spotlight",
+            "open Safari",
+            "open https://example.com",
+            "window left",
+            "press #1",
+            "fill #1 hello",
+            "pick #1 choice",
+            "click on the Save button",
+        ] {
+            let cmd = parse_line(refused).expect("valid command");
+            assert!(!is_allowed_in_observe_only(&cmd), "{refused} must be refused in observe-only");
+        }
     }
 
     #[test]

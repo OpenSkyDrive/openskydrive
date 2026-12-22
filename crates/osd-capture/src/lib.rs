@@ -3,8 +3,10 @@
 //! The pure parts (picture sizing, skipping unchanged pictures) live here; the macOS capture
 //! itself is in [`macos`].
 
+pub mod display;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod watch;
 
 use std::time::Duration;
 

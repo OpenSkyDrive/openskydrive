@@ -5,6 +5,8 @@ mod audio_check;
 #[cfg(target_os = "macos")]
 mod batch;
 #[cfg(target_os = "macos")]
+mod config;
+#[cfg(target_os = "macos")]
 mod cursor_demo;
 #[cfg(target_os = "macos")]
 mod doctor;
@@ -12,6 +14,8 @@ mod doctor;
 mod gate;
 #[cfg(target_os = "macos")]
 mod key_store;
+#[cfg(target_os = "macos")]
+mod language_setting;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
@@ -59,6 +63,29 @@ fn resolve(base: Option<&std::path::Path>, path: &std::path::Path) -> std::path:
     }
 }
 
+/// Parses a model provider name (`openai` or `gemini`).
+fn parse_provider(text: &str) -> Result<osd_engine::provider::Provider, String> {
+    osd_engine::provider::Provider::from_word(text).ok_or_else(|| "expected `openai` or `gemini`".to_owned())
+}
+
+/// Parses a session language (`auto`, `en`, `fr`, `es`, `de`, `it`, `pt`, `nl`, `ja`, `ko`, `zh`, or name).
+fn parse_language(text: &str) -> Result<osd_engine::language::Language, String> {
+    osd_engine::language::Language::from_word(text).ok_or_else(|| {
+        "expected `auto`, `en`, `fr`, `es`, `de`, `it`, `pt`, `nl`, `ja`, `ko`, or `zh`".to_owned()
+    })
+}
+
+/// Validates a custom protected-app bundle-ID prefix.
+#[cfg(target_os = "macos")]
+fn parse_protected_app(text: &str) -> Result<String, String> {
+    config::validate_protected_app(text)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_protected_app(text: &str) -> Result<String, String> {
+    Ok(text.trim().to_owned())
+}
+
 /// Parses a number of seconds: finite and not negative.
 fn parse_seconds(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
@@ -77,6 +104,13 @@ enum CliCommand {
     },
     /// Print the frontmost app's interface as a text outline.
     Inspect,
+    /// List connected displays with their indices, resolutions, and origins.
+    Displays,
+    /// View, create, or validate the persistent app configuration file (`config.json`).
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
     /// Take one picture of the screen and write it as a JPEG.
     Capture {
         /// Where to write the picture.
@@ -84,6 +118,9 @@ enum CliCommand {
         /// Largest picture width in pixels.
         #[arg(long, default_value_t = 1280)]
         max_width: u32,
+        /// Display to capture (`main`, `1`, `2`, ..., or a macOS display ID).
+        #[arg(long)]
+        display: Option<String>,
     },
     /// Start a live voice session with the model.
     Start(Box<StartOptions>),
@@ -129,9 +166,24 @@ enum CliCommand {
     Run(RunOptions),
 }
 
-/// The keychain item `start` reads when none is named.
-const DEFAULT_KEYCHAIN_SERVICE: &str = "openskydrive.openai";
-/// The account of that item.
+/// Actions for `openskydrive config`.
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Print the active configuration file contents (default).
+    Show,
+    /// Print the path to `config.json`.
+    Path,
+    /// Write a starter `config.json` file.
+    Init {
+        /// Overwrite an existing `config.json`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check `config.json` for syntax or schema errors.
+    Validate,
+}
+
+/// The account of the default keychain item.
 const DEFAULT_KEYCHAIN_ACCOUNT: &str = "default";
 
 /// Options for opening the app the way a person does: set up what is missing, then start.
@@ -150,19 +202,31 @@ struct OpenOptions {
 /// Options for the `start` subcommand.
 #[derive(Debug, clap::Args)]
 struct StartOptions {
-    /// The realtime model to talk to.
-    #[arg(long, default_value = "gpt-realtime-2.1")]
-    model: String,
-    /// The voice the model speaks with.
-    #[arg(long, default_value = "marin")]
-    voice: String,
+    /// Model provider: `openai` (default) or `gemini` (Gemini Live).
+    #[arg(long, default_value = "openai", value_parser = parse_provider)]
+    provider: osd_engine::provider::Provider,
+    /// The realtime model to talk to. Defaults to `gpt-realtime-2.1` for OpenAI and
+    /// `gemini-4-live` for Gemini.
+    #[arg(long)]
+    model: Option<String>,
+    /// The voice the model speaks with. Defaults to `marin` for OpenAI and `Puck` for Gemini.
+    #[arg(long)]
+    voice: Option<String>,
+    /// Spoken and transcribed language (`auto`, `en`, `fr`, `es`, `de`, `it`, `pt`, `nl`, `ja`,
+    /// `ko`, `zh`). Defaults to the saved language preference (English initially).
+    #[arg(long, value_parser = parse_language)]
+    language: Option<osd_engine::language::Language>,
     /// Largest width in pixels of the pictures sent to the model.
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
-    /// Keychain service that holds the OpenAI API key, used when OPENAI_API_KEY is not set.
-    #[arg(long, default_value = DEFAULT_KEYCHAIN_SERVICE)]
-    keychain_service: String,
-    /// Keychain account that holds the OpenAI API key.
+    /// Initial display to watch and control (`main`, `1`, `2`, ..., or a macOS display ID).
+    #[arg(long)]
+    display: Option<String>,
+    /// Keychain service that holds the provider's API key, used when its environment variable is
+    /// not set. Defaults to `openskydrive.openai` or `openskydrive.gemini`.
+    #[arg(long)]
+    keychain_service: Option<String>,
+    /// Keychain account that holds the API key.
     #[arg(long, default_value = DEFAULT_KEYCHAIN_ACCOUNT)]
     keychain_account: String,
     /// Send this text as the first request instead of waiting for speech.
@@ -187,14 +251,14 @@ struct StartOptions {
     #[arg(long)]
     record: bool,
     /// The vision model that `find` asks for exact positions of things the voice model
-    /// cannot aim at by itself. It must accept a reasoning effort. An empty name turns
-    /// `find` off.
-    #[arg(long, default_value = "gpt-6-luna")]
-    locator_model: String,
-    /// The text model `explain` asks to plan a lesson. A fast one keeps the wait short: the
-    /// board shows step 1 within a few seconds. An empty name turns `explain` off.
-    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_MODEL)]
-    lesson_model: String,
+    /// cannot aim at by itself. Defaults to `gpt-6-luna` for OpenAI and `gemini-3-flash-preview`
+    /// for Gemini. An empty name turns `find` off.
+    #[arg(long)]
+    locator_model: Option<String>,
+    /// The text model `explain` asks to plan a lesson. Defaults to `gpt-6-luna` for OpenAI and
+    /// `gemini-3-flash-preview` for Gemini. An empty name turns `explain` off.
+    #[arg(long)]
+    lesson_model: Option<String>,
     /// The reasoning effort asked of the lesson model; `default` sends none and leaves it to
     /// the model.
     #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_EFFORT,
@@ -238,12 +302,159 @@ struct StartOptions {
     /// casual ones included, so an account can still be closed for it.
     #[arg(long, conflicts_with = "no_chess_engine")]
     chess_engine_everywhere: bool,
+    /// Start in observe-only (hands-off) mode: OpenSkyDrive sees, speaks, draws, reads, and
+    /// teaches on the board, but refuses all mouse, keyboard, window, and app-launching input
+    /// until you re-enable control from the menu bar.
+    #[arg(long)]
+    observe_only: bool,
+    /// Additional macOS app bundle-ID prefix to protect (hidden from pictures and refused for
+    /// input). May be passed multiple times and merges with `protected_apps` in `config.json`.
+    #[arg(long, value_name = "BUNDLE_ID", value_parser = parse_protected_app)]
+    protect_app: Vec<String>,
     /// Exit once the model finishes a reply without asking to act.
     #[arg(long)]
     exit_when_idle: bool,
     /// Seconds to keep the overlay on screen before exiting with --exit-when-idle.
     #[arg(long, default_value_t = 2.0, value_parser = parse_seconds)]
     linger: f64,
+}
+
+impl StartOptions {
+    /// Selected model provider.
+    fn provider(&self) -> osd_engine::provider::Provider {
+        self.provider
+    }
+
+    /// Resolved realtime model name for the selected provider.
+    fn resolved_model(&self) -> String {
+        self.model.clone().unwrap_or_else(|| self.provider.default_realtime_model().to_owned())
+    }
+
+    /// Resolved voice name for the selected provider.
+    fn resolved_voice(&self) -> String {
+        self.voice.clone().unwrap_or_else(|| self.provider.default_voice().to_owned())
+    }
+
+    /// Resolved keychain service for the selected provider.
+    fn resolved_keychain_service(&self) -> String {
+        self.keychain_service.clone().unwrap_or_else(|| self.provider.default_keychain_service().to_owned())
+    }
+
+    /// Resolved vision locator model name for the selected provider.
+    fn resolved_locator_model(&self) -> String {
+        self.locator_model.clone().unwrap_or_else(|| self.provider.default_locator_model().to_owned())
+    }
+
+    /// Resolved lesson planner model name for the selected provider.
+    fn resolved_lesson_model(&self) -> String {
+        self.lesson_model.clone().unwrap_or_else(|| self.provider.default_lesson_model().to_owned())
+    }
+
+    /// Merges `config` into `self` with strict precedence: explicit CLI flags > `config.json` > defaults.
+    #[cfg(target_os = "macos")]
+    fn apply_config(&mut self, cfg: &config::AppConfig, is_explicit: impl Fn(&str) -> bool) {
+        if let Some(provider) = cfg.provider
+            && !is_explicit("provider")
+        {
+            self.provider = provider;
+        }
+        if let Some(model) = &cfg.model
+            && !is_explicit("model")
+        {
+            self.model = Some(model.clone());
+        }
+        if let Some(voice) = &cfg.voice
+            && !is_explicit("voice")
+        {
+            self.voice = Some(voice.clone());
+        }
+        if let Some(language) = cfg.language
+            && !is_explicit("language")
+        {
+            self.language = Some(language);
+        }
+        if let Some(width) = cfg.picture_width
+            && !is_explicit("picture_width")
+        {
+            self.picture_width = width;
+        }
+        if let Some(seconds) = cfg.watch_seconds
+            && !is_explicit("watch_seconds")
+        {
+            self.watch_seconds = seconds;
+        }
+        if let Some(display) = &cfg.display
+            && !is_explicit("display")
+        {
+            self.display = Some(display.clone());
+        }
+        if let Some(locator) = &cfg.locator_model
+            && !is_explicit("locator_model")
+        {
+            self.locator_model = Some(locator.clone());
+        }
+        if let Some(lesson) = &cfg.lesson_model
+            && !is_explicit("lesson_model")
+        {
+            self.lesson_model = Some(lesson.clone());
+        }
+        if let Some(effort) = &cfg.lesson_effort
+            && !is_explicit("lesson_effort")
+        {
+            self.lesson_effort = effort.clone();
+        }
+        if let Some(wake) = cfg.wake_word
+            && !is_explicit("wake_word")
+        {
+            self.wake_word = wake;
+        }
+        if let Some(phrase) = &cfg.wake_phrase
+            && !is_explicit("wake_phrase")
+        {
+            self.wake_phrase = phrase.clone();
+        }
+        if let Some(talk) = cfg.talk_key
+            && !is_explicit("talk_key")
+        {
+            self.talk_key = talk;
+        }
+        if let Some(no_cursor) = cfg.no_cursor
+            && !is_explicit("no_cursor")
+        {
+            self.no_cursor = no_cursor;
+        }
+        if let Some(no_echo) = cfg.no_echo_cancellation
+            && !is_explicit("no_echo_cancellation")
+        {
+            self.no_echo_cancellation = no_echo;
+        }
+        if let Some(no_log) = cfg.no_log
+            && !is_explicit("no_log")
+        {
+            self.no_log = no_log;
+        }
+        if let Some(no_update) = cfg.no_update_check
+            && !is_explicit("no_update_check")
+        {
+            self.no_update_check = no_update;
+        }
+        if let Some(mcp) = &cfg.mcp_config
+            && !is_explicit("mcp_config")
+        {
+            self.mcp_config = Some(mcp.clone());
+        }
+        if let Some(observe) = cfg.observe_only
+            && !is_explicit("observe_only")
+        {
+            self.observe_only = observe;
+        }
+        // Custom protected apps merge (config + CLI) so CLI additions never weaken config protection.
+        for app in &cfg.protected_apps {
+            if !self.protect_app.iter().any(|existing| existing.eq_ignore_ascii_case(app)) {
+                self.protect_app.push(app.clone());
+            }
+        }
+    }
 }
 
 /// Options for the `run` subcommand.
@@ -266,26 +477,61 @@ struct RunOptions {
 
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
+    use clap::CommandFactory;
+    use clap::FromArgMatches;
+    use clap::parser::ValueSource;
+
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
     // Paths are resolved by hand and the process stays in `/`. Moving the whole process into
     // the caller's folder would make every system library that asks for the current folder
     // wait on a privacy prompt when that folder is protected (Documents, Desktop, ...).
     let base = cli.working_dir.as_deref();
+    let apply_saved_config =
+        |options: &mut StartOptions, sub_matches: Option<&clap::ArgMatches>| -> anyhow::Result<()> {
+            if let Some(cfg) = config::load().map_err(anyhow::Error::msg)? {
+                options.apply_config(&cfg, |id| {
+                    sub_matches.and_then(|m| m.value_source(id)) == Some(ValueSource::CommandLine)
+                });
+            }
+            Ok(())
+        };
     let Some(command) = cli.command else {
-        return setup::launch(default_open_options(false));
+        let mut open = default_open_options(false);
+        apply_saved_config(&mut open.start, None)?;
+        return setup::launch(open);
     };
     match command {
-        CliCommand::Setup => setup::launch(default_open_options(true)),
-        CliCommand::Open(options) => setup::launch(*options),
+        CliCommand::Setup => {
+            let mut open = default_open_options(true);
+            apply_saved_config(&mut open.start, None)?;
+            setup::launch(open)
+        }
+        CliCommand::Open(mut options) => {
+            apply_saved_config(&mut options.start, matches.subcommand_matches("open"))?;
+            setup::launch(*options)
+        }
         CliCommand::FailureDialog { reason } => setup::show_failure_dialog(&reason),
         CliCommand::Doctor { request } => doctor::report(request),
         CliCommand::Inspect => {
             print_stdout(&runner::inspect_text(runner::default_geometry(None))?);
             Ok(())
         }
-        CliCommand::Capture { path, max_width } => capture_once(&resolve(base, &path), max_width),
-        CliCommand::Start(options) => live::run(*options),
+        CliCommand::Displays => {
+            let displays = osd_capture::macos::list_displays();
+            let text = osd_capture::display::format_display_list(&displays, None);
+            print_stdout(&format!("{text}\n"));
+            Ok(())
+        }
+        CliCommand::Config { action } => run_config_command(action.unwrap_or(ConfigAction::Show)),
+        CliCommand::Capture { path, max_width, display } => {
+            capture_once(&resolve(base, &path), max_width, display.as_deref())
+        }
+        CliCommand::Start(mut options) => {
+            apply_saved_config(&mut options, matches.subcommand_matches("start"))?;
+            live::run(*options)
+        }
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
         CliCommand::CursorDemo { snapshots, tour, frames, idle } => {
@@ -323,6 +569,51 @@ fn print_stdout(text: &str) {
     let _ = std::io::stdout().lock().write_all(text.as_bytes());
 }
 
+/// Runs `openskydrive config [show|path|init|validate]`.
+#[cfg(target_os = "macos")]
+fn run_config_command(action: ConfigAction) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let path = config::default_path().context("the home folder is unknown")?;
+    match action {
+        ConfigAction::Path => {
+            print_stdout(&format!("{}\n", path.display()));
+            Ok(())
+        }
+        ConfigAction::Init { force } => {
+            config::init_at(&path, force).map_err(anyhow::Error::msg)?;
+            print_stdout(&format!("Wrote starter config to {}\n", path.display()));
+            Ok(())
+        }
+        ConfigAction::Validate => match config::load_from(&path).map_err(anyhow::Error::msg)? {
+            Some(cfg) => {
+                print_stdout(&format!(
+                    "Valid config at {} ({} custom protected app(s)).\n",
+                    path.display(),
+                    cfg.protected_apps.len()
+                ));
+                Ok(())
+            }
+            None => {
+                print_stdout(&format!(
+                    "No config file at {} (run `openskydrive config init` to create one).\n",
+                    path.display()
+                ));
+                Ok(())
+            }
+        },
+        ConfigAction::Show => match config::load_from(&path).map_err(anyhow::Error::msg)? {
+            Some(cfg) => {
+                print_stdout(&cfg.to_pretty_json());
+                Ok(())
+            }
+            None => {
+                print_stdout(&format!("No config file at {} (using built-in defaults).\n", path.display()));
+                Ok(())
+            }
+        },
+    }
+}
+
 /// Prints the latest session's record, its path, or the list of kept records.
 #[cfg(target_os = "macos")]
 fn show_logs(path_only: bool, list: bool) -> anyhow::Result<()> {
@@ -348,10 +639,23 @@ fn show_logs(path_only: bool, list: bool) -> anyhow::Result<()> {
 
 /// Takes one picture of the screen and writes it to `path`.
 #[cfg(target_os = "macos")]
-fn capture_once(path: &std::path::Path, max_width: u32) -> anyhow::Result<()> {
+fn capture_once(path: &std::path::Path, max_width: u32, display: Option<&str>) -> anyhow::Result<()> {
     use anyhow::Context;
-    let frame =
-        osd_capture::macos::ScreenCapturer::new(max_width, batch::is_hidden_from_pictures)?.capture()?;
+    let display_id = match display {
+        Some(selector) => {
+            let displays = osd_capture::macos::list_displays();
+            let found = osd_capture::display::resolve_display(&displays, selector)
+                .with_context(|| format!("unknown display `{selector}`; run `openskydrive displays`"))?;
+            Some(found.id)
+        }
+        None => None,
+    };
+    let frame = osd_capture::macos::ScreenCapturer::for_display(
+        display_id,
+        max_width,
+        batch::is_hidden_from_pictures,
+    )?
+    .capture()?;
     std::fs::write(path, &frame.jpeg).with_context(|| format!("could not write {}", path.display()))?;
     tracing::info!(width = frame.width, height = frame.height, bytes = frame.jpeg.len(), "picture written");
     Ok(())
@@ -673,5 +977,112 @@ mod tests {
         assert!(parse_cli(&["cursor-demo", "--tour", "--frames"]).is_err());
         assert!(parse_cli(&["cursor-demo", "--frames"]).is_err());
         assert!(parse_cli(&["cursor-demo", "--frames", "out", "--idle", "3"]).is_err());
+    }
+
+    #[test]
+    fn provider_flag_resolves_gemini_and_openai_defaults() {
+        let Ok(Cli { command: Some(CliCommand::Start(openai)), .. }) = parse_cli(&["start"]) else {
+            panic!("default start should parse");
+        };
+        assert_eq!(openai.provider(), osd_engine::provider::Provider::OpenAi);
+        assert_eq!(openai.resolved_model(), "gpt-realtime-2.1");
+        assert_eq!(openai.resolved_voice(), "marin");
+        assert_eq!(openai.resolved_locator_model(), "gpt-6-luna");
+        assert_eq!(openai.resolved_keychain_service(), "openskydrive.openai");
+
+        let Ok(Cli { command: Some(CliCommand::Start(gemini)), .. }) =
+            parse_cli(&["start", "--provider", "gemini"])
+        else {
+            panic!("gemini start should parse");
+        };
+        assert_eq!(gemini.provider(), osd_engine::provider::Provider::Gemini);
+        assert_eq!(gemini.resolved_model(), "gemini-4-live");
+        assert_eq!(gemini.resolved_voice(), "Puck");
+        assert_eq!(gemini.resolved_locator_model(), "gemini-3-flash-preview");
+        assert_eq!(gemini.resolved_lesson_model(), "gemini-3-flash-preview");
+        assert_eq!(gemini.resolved_keychain_service(), "openskydrive.gemini");
+        assert!(parse_cli(&["start", "--provider", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn language_flag_accepts_codes_names_and_auto() {
+        let Ok(Cli { command: Some(CliCommand::Start(opts)), .. }) =
+            parse_cli(&["start", "--language", "fr"])
+        else {
+            panic!("language flag should parse");
+        };
+        assert_eq!(opts.language, Some(osd_engine::language::Language::French));
+        let Ok(Cli { command: Some(CliCommand::Start(auto_opts)), .. }) =
+            parse_cli(&["start", "--language", "auto"])
+        else {
+            panic!("auto language should parse");
+        };
+        assert_eq!(auto_opts.language, Some(osd_engine::language::Language::Auto));
+        assert!(parse_cli(&["start", "--language", "klingon"]).is_err());
+    }
+
+    #[test]
+    fn displays_subcommand_and_display_flags_parse() {
+        assert!(matches!(parse_cli(&["displays"]), Ok(Cli { command: Some(CliCommand::Displays), .. })));
+        let Ok(Cli { command: Some(CliCommand::Start(opts)), .. }) = parse_cli(&["start", "--display", "2"])
+        else {
+            panic!("start --display should parse");
+        };
+        assert_eq!(opts.display.as_deref(), Some("2"));
+        let Ok(Cli { command: Some(CliCommand::Capture { display, .. }), .. }) =
+            parse_cli(&["capture", "out.jpg", "--display", "main"])
+        else {
+            panic!("capture --display should parse");
+        };
+        assert_eq!(display.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn config_subcommand_observe_only_and_protect_app_parse_and_merge() {
+        assert!(matches!(
+            parse_cli(&["config"]),
+            Ok(Cli { command: Some(CliCommand::Config { action: None }), .. })
+        ));
+        assert!(matches!(
+            parse_cli(&["config", "path"]),
+            Ok(Cli { command: Some(CliCommand::Config { action: Some(ConfigAction::Path) }), .. })
+        ));
+        assert!(matches!(
+            parse_cli(&["config", "init", "--force"]),
+            Ok(Cli {
+                command: Some(CliCommand::Config { action: Some(ConfigAction::Init { force: true }) }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli(&["config", "validate"]),
+            Ok(Cli { command: Some(CliCommand::Config { action: Some(ConfigAction::Validate) }), .. })
+        ));
+
+        let Ok(Cli { command: Some(CliCommand::Start(mut opts)), .. }) = parse_cli(&[
+            "start",
+            "--provider",
+            "openai",
+            "--observe-only",
+            "--protect-app",
+            "com.mybank.mac",
+        ]) else {
+            panic!("start flags should parse");
+        };
+        assert!(opts.observe_only);
+        assert_eq!(opts.protect_app, vec!["com.mybank.mac"]);
+        assert!(parse_cli(&["start", "--protect-app", "com."]).is_err());
+
+        // Explicit CLI `--provider openai` wins over config `gemini`, while unspecified config
+        // fields (`language`, `display`, `protected_apps`) are inherited.
+        let cfg = config::parse(
+            r#"{"provider":"gemini","language":"fr","display":"2","protected_apps":["org.acme.hr"]}"#,
+        )
+        .expect("valid config");
+        opts.apply_config(&cfg, |id| matches!(id, "provider" | "observe_only"));
+        assert_eq!(opts.provider(), osd_engine::provider::Provider::OpenAi);
+        assert_eq!(opts.language, Some(osd_engine::language::Language::French));
+        assert_eq!(opts.display.as_deref(), Some("2"));
+        assert_eq!(opts.protect_app, vec!["com.mybank.mac", "org.acme.hr"]);
     }
 }

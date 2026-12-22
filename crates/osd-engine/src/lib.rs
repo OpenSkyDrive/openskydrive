@@ -4,12 +4,17 @@
 //! [`session::Session`] holds the protocol logic with no I/O, so it is tested directly.
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
+pub mod control_mode;
 pub mod cost;
+pub mod engine;
+pub mod gemini;
 pub mod instructions;
 pub mod key_check;
+pub mod language;
 pub mod line_stream;
 pub mod locate;
 pub mod protocol;
+pub mod provider;
 pub mod realtime;
 pub mod reply_mode;
 pub mod session;
@@ -25,6 +30,15 @@ pub mod wake_gate;
 /// Samples per second of all audio exchanged with the engine: mono, signed 16-bit.
 pub const SAMPLE_RATE: u32 = 24_000;
 
+/// One low-detail intermediate picture captured during a `watch SECONDS` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchFrame {
+    /// Encoded JPEG bytes.
+    pub jpeg: Vec<u8>,
+    /// Elapsed time since the watch started, in milliseconds.
+    pub elapsed_ms: u64,
+}
+
 /// Something the app sends to the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineInput {
@@ -38,6 +52,9 @@ pub enum EngineInput {
         call_id: String,
         /// What happened, in plain text for the model.
         report: String,
+        /// Intermediate low-detail frames from a `watch` command, sent chronologically before
+        /// `picture` and purged once the reply completes.
+        watch_frames: Vec<WatchFrame>,
         /// The screen after the commands ran.
         picture: Option<Vec<u8>>,
         /// An enlarged picture of one area, when the batch asked for one.
@@ -71,6 +88,9 @@ pub enum EngineInput {
     /// Forget microphone audio sent but not yet taken into the conversation, because the
     /// assistant went to sleep in the middle of it.
     ClearAudio,
+    /// Gracefully end this session once idle so a fresh connection starts with updated
+    /// settings (such as a new language).
+    Renew,
 }
 
 /// Something the engine tells the app.

@@ -123,6 +123,7 @@ async fn evaluate(world: &mut dyn World, api_key: &str, model: &str) -> Outcome 
         settings: SessionSettings {
             instructions: instructions::build(1280, 828, false),
             voice: "marin".to_owned(),
+            language: osd_engine::language::Language::English,
             is_text_only: true,
             tools: Vec::new(),
         },
@@ -201,6 +202,7 @@ async fn evaluate(world: &mut dyn World, api_key: &str, model: &str) -> Outcome 
                 send(EngineInput::CallResult {
                     call_id,
                     report,
+                    watch_frames: Vec::new(),
                     picture: None,
                     zoom: None,
                     should_reply: true,
@@ -217,6 +219,7 @@ async fn evaluate(world: &mut dyn World, api_key: &str, model: &str) -> Outcome 
                 send(EngineInput::CallResult {
                     call_id,
                     report,
+                    watch_frames: Vec::new(),
                     picture: None,
                     zoom: None,
                     should_reply: true,

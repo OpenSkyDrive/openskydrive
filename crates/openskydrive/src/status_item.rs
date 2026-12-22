@@ -11,6 +11,7 @@ use objc2_app_kit::{
     NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer, NSURL, ns_string};
+use osd_engine::language::Language;
 use osd_engine::tutor_mode::TutorMode;
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
@@ -45,12 +46,38 @@ const HEADER_TAG: isize = 4;
 const REPLY_TAG: isize = 5;
 /// The first line of the menu while no task is open.
 const HEADER: &str = "OpenSkyDrive is listening";
+/// The first line of the menu while observe-only (hands-off) mode is on.
+const OBSERVE_HEADER: &str = "OpenSkyDrive is observing (hands-off)";
+/// Marks the menu line that toggles mouse and keyboard control.
+const CONTROL_TAG: isize = 101;
 /// Marks the menu line that shows the cost so far.
 const COST_ITEM_TAG: isize = 6;
 /// Marks the "Tutor" line, whose submenu holds one line per mode.
 const TUTOR_TAG: isize = 7;
+/// Marks the "Language" line, whose submenu holds one line per supported language.
+const LANGUAGE_TAG: isize = 9;
+/// Marks the "Display" line, whose submenu holds one line per connected display.
+const DISPLAY_TAG: isize = 100;
 /// The tag of the first mode's line in the "Tutor" submenu; the others follow in menu order.
 const FIRST_TUTOR_MODE_TAG: isize = 10;
+/// The tag of the first language's line in the "Language" submenu.
+const FIRST_LANGUAGE_TAG: isize = 30;
+/// Base tag for dynamically populated display entries (`50..66`).
+const FIRST_DISPLAY_TAG: isize = 50;
+/// Maximum displays listed in the "Display" submenu.
+const MAX_DISPLAY_ITEMS: usize = 16;
+
+/// The menu tag for the 0-based display entry `slot`.
+pub fn display_tag(slot: usize) -> Option<isize> {
+    (slot < MAX_DISPLAY_ITEMS).then(|| FIRST_DISPLAY_TAG + isize::try_from(slot).unwrap_or_default())
+}
+
+/// The 0-based display entry slot for `tag`, or `None` for any other tag.
+pub fn display_slot_for_tag(tag: isize) -> Option<usize> {
+    let offset = tag.checked_sub(FIRST_DISPLAY_TAG)?;
+    let slot = usize::try_from(offset).ok()?;
+    (slot < MAX_DISPLAY_ITEMS).then_some(slot)
+}
 
 /// The tag of `mode`'s line in the "Tutor" submenu.
 pub fn tutor_tag(mode: TutorMode) -> isize {
@@ -61,6 +88,17 @@ pub fn tutor_tag(mode: TutorMode) -> isize {
 /// The mode a line of the "Tutor" submenu stands for, or `None` for any other tag.
 pub fn tutor_mode_for_tag(tag: isize) -> Option<TutorMode> {
     TutorMode::ALL.into_iter().find(|mode| tutor_tag(*mode) == tag)
+}
+
+/// The tag of `language`'s line in the "Language" submenu.
+pub fn language_tag(language: Language) -> isize {
+    let index = Language::ALL.iter().position(|each| *each == language).unwrap_or_default();
+    FIRST_LANGUAGE_TAG + isize::try_from(index).unwrap_or_default()
+}
+
+/// The language a line of the "Language" submenu stands for, or `None` for any other tag.
+pub fn language_for_tag(tag: isize) -> Option<Language> {
+    Language::ALL.into_iter().find(|language| language_tag(*language) == tag)
 }
 
 /// The menu line for the cost so far, such as
@@ -100,6 +138,10 @@ pub struct Actions {
     pub is_cursor_shown: Cell<bool>,
     /// Shows or hides the assistant's cursor.
     pub on_cursor_shown: Box<dyn Fn(bool)>,
+    /// Whether mouse and keyboard control is allowed (ticked) or observe-only (unticked).
+    pub is_input_allowed: Box<dyn Fn() -> bool>,
+    /// Switches mouse and keyboard control on (true) or off (false, observe-only).
+    pub on_input_allowed: Box<dyn Fn(bool)>,
     /// Whether replies are spoken (ticked) or written; read each time the menu opens, since
     /// the model can also switch it.
     pub is_reply_spoken: Box<dyn Fn() -> bool>,
@@ -115,6 +157,16 @@ pub struct Actions {
     /// False when the session has no board or no lesson planner: the "Tutor" line is shown
     /// greyed out.
     pub can_tutor: bool,
+    /// The active language; read each time the menu opens since the model can also switch it.
+    pub language: Box<dyn Fn() -> Language>,
+    /// Sets the language the person picked.
+    pub on_language: Box<dyn Fn(Language)>,
+    /// Connected displays and the currently watched display ID, read when the menu opens.
+    pub displays: Box<dyn Fn() -> (Vec<osd_capture::display::DisplayInfo>, u32)>,
+    /// Switches the watched display to the selected `CGDirectDisplayID`.
+    pub on_display: Box<dyn Fn(u32)>,
+    /// Snapshot of connected display IDs built when the menu opened, indexed by submenu slot.
+    pub display_ids_at_open: std::cell::RefCell<Vec<u32>>,
     /// Whether listening is paused.
     pub is_paused: Box<dyn Fn() -> bool>,
     /// Listening: stop what the assistant is saying and doing, and pause listening.
@@ -182,6 +234,16 @@ define_class!(
             (actions.on_cursor_shown)(is_shown);
         }
 
+        #[unsafe(method(toggleInputAllowed:))]
+        fn toggle_input_allowed(&self, sender: Option<&AnyObject>) {
+            let actions = self.ivars();
+            let is_allowed = !(actions.is_input_allowed)();
+            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
+                item.setState(tick(is_allowed));
+            }
+            (actions.on_input_allowed)(is_allowed);
+        }
+
         #[unsafe(method(toggleReplySpoken:))]
         fn toggle_reply_spoken(&self, sender: Option<&AnyObject>) {
             let actions = self.ivars();
@@ -198,6 +260,23 @@ define_class!(
             let Some(mode) = tutor_mode_for_tag(item.tag()) else { return };
             // The ticks are set again from the mode each time the menu opens.
             (self.ivars().on_tutor_mode)(mode);
+        }
+
+        #[unsafe(method(chooseLanguage:))]
+        fn choose_language(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(language) = language_for_tag(item.tag()) else { return };
+            (self.ivars().on_language)(language);
+        }
+
+        #[unsafe(method(chooseDisplay:))]
+        fn choose_display(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(slot) = display_slot_for_tag(item.tag()) else { return };
+            let display_id = self.ivars().display_ids_at_open.borrow().get(slot).copied();
+            if let Some(id) = display_id {
+                (self.ivars().on_display)(id);
+            }
         }
 
         #[unsafe(method(toggleTask:))]
@@ -241,10 +320,20 @@ define_class!(
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
             let is_paused = (self.ivars().is_paused)();
+            let is_input_allowed = (self.ivars().is_input_allowed)();
             if let Some(header) = menu.itemWithTag(HEADER_TAG) {
                 let line = if is_paused { None } else { (self.ivars().task_line)() };
-                let fallback = if is_paused { PAUSED_HEADER } else { HEADER };
+                let fallback = if is_paused {
+                    PAUSED_HEADER
+                } else if !is_input_allowed {
+                    OBSERVE_HEADER
+                } else {
+                    HEADER
+                };
                 header.setTitle(&NSString::from_str(line.as_deref().unwrap_or(fallback)));
+            }
+            if let Some(item) = menu.itemWithTag(CONTROL_TAG) {
+                item.setState(tick(is_input_allowed));
             }
             if let Some(item) = menu.itemWithTag(PAUSE_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(pause_title(is_paused)));
@@ -254,6 +343,18 @@ define_class!(
             }
             if let Some(submenu) = menu.itemWithTag(TUTOR_TAG).and_then(|item| item.submenu()) {
                 tick_tutor_mode(&submenu, (self.ivars().tutor_mode)());
+            }
+            if let Some(submenu) = menu.itemWithTag(LANGUAGE_TAG).and_then(|item| item.submenu()) {
+                tick_language(&submenu, (self.ivars().language)());
+            }
+            if let Some(display_item) = menu.itemWithTag(DISPLAY_TAG)
+                && let Some(submenu) = display_item.submenu()
+            {
+                let (displays, active_id) = (self.ivars().displays)();
+                populate_displays(self.mtm(), &submenu, self, &displays, active_id);
+                display_item.setEnabled(displays.len() > 1);
+                *self.ivars().display_ids_at_open.borrow_mut() =
+                    displays.iter().take(MAX_DISPLAY_ITEMS).map(|d| d.id).collect();
             }
             let shown = (self.ivars().task_shown)();
             self.ivars().task_shown_at_open.set(shown);
@@ -268,7 +369,7 @@ define_class!(
             if let Some(item) = menu.itemWithTag(COST_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(&cost_title(&(self.ivars().cost)())));
                 item.setToolTip(Some(ns_string!(
-                    "An estimate from the tokens each answer reports and OpenAI's list prices, not the bill."
+                    "An estimate from the tokens each answer reports and the provider's list prices, not the bill."
                 )));
             }
             let Some(version) = self.ivars().newer_version.get() else { return };
@@ -344,6 +445,11 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
     cursor.setState(tick(target.ivars().is_cursor_shown.get()));
     menu.addItem(&cursor);
+    let control =
+        menu_item(mtm, ns_string!("Allow Mouse & Keyboard"), Some(sel!(toggleInputAllowed:)), &target);
+    control.setTag(CONTROL_TAG);
+    control.setState(tick((target.ivars().is_input_allowed)()));
+    menu.addItem(&control);
     let reply = menu_item(mtm, ns_string!("Speak Replies"), Some(sel!(toggleReplySpoken:)), &target);
     reply.setTag(REPLY_TAG);
     reply.setState(tick((target.ivars().is_reply_spoken)()));
@@ -362,6 +468,29 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     tick_tutor_mode(&modes, (target.ivars().tutor_mode)());
     tutor.setSubmenu(Some(&modes));
     menu.addItem(&tutor);
+    let language = menu_item(mtm, ns_string!("Language"), None, &target);
+    language.setTag(LANGUAGE_TAG);
+    let languages = NSMenu::new(mtm);
+    languages.setAutoenablesItems(false);
+    for lang in Language::ALL {
+        let line = menu_item(mtm, &NSString::from_str(lang.title()), Some(sel!(chooseLanguage:)), &target);
+        line.setTag(language_tag(lang));
+        languages.addItem(&line);
+    }
+    tick_language(&languages, (target.ivars().language)());
+    language.setSubmenu(Some(&languages));
+    menu.addItem(&language);
+    let display = menu_item(mtm, ns_string!("Display"), None, &target);
+    display.setTag(DISPLAY_TAG);
+    let display_menu = NSMenu::new(mtm);
+    display_menu.setAutoenablesItems(false);
+    let (displays, active_id) = (target.ivars().displays)();
+    populate_displays(mtm, &display_menu, &target, &displays, active_id);
+    display.setEnabled(displays.len() > 1);
+    *target.ivars().display_ids_at_open.borrow_mut() =
+        displays.iter().take(MAX_DISPLAY_ITEMS).map(|d| d.id).collect();
+    display.setSubmenu(Some(&display_menu));
+    menu.addItem(&display);
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);
@@ -397,6 +526,35 @@ fn tick_tutor_mode(submenu: &NSMenu, mode: TutorMode) {
     }
 }
 
+/// Ticks `language`'s line in the "Language" submenu and unticks the others.
+fn tick_language(submenu: &NSMenu, language: Language) {
+    for each in Language::ALL {
+        if let Some(line) = submenu.itemWithTag(language_tag(each)) {
+            line.setState(tick(each == language));
+        }
+    }
+}
+
+/// Rebuilds the "Display" submenu items from connected displays and ticks `active_id`.
+fn populate_displays(
+    mtm: MainThreadMarker,
+    submenu: &NSMenu,
+    target: &MenuTarget,
+    displays: &[osd_capture::display::DisplayInfo],
+    active_id: u32,
+) {
+    submenu.removeAllItems();
+    for (slot, display) in displays.iter().take(MAX_DISPLAY_ITEMS).enumerate() {
+        let line =
+            menu_item(mtm, &NSString::from_str(&display.menu_title()), Some(sel!(chooseDisplay:)), target);
+        if let Some(tag) = display_tag(slot) {
+            line.setTag(tag);
+        }
+        line.setState(tick(display.id == active_id));
+        submenu.addItem(&line);
+    }
+}
+
 /// The tick beside a menu item that is switched on.
 fn tick(is_on: bool) -> NSControlStateValue {
     if is_on { NSControlStateValueOn } else { NSControlStateValueOff }
@@ -425,8 +583,9 @@ fn menu_item(
 #[cfg(test)]
 mod tests {
     use super::{
-        TaskShown, TutorMode, cost_title, icon_title, pause_title, task_toggle_title, tutor_mode_for_tag,
-        tutor_tag, update_title,
+        Language, TaskShown, TutorMode, cost_title, display_slot_for_tag, display_tag, icon_title,
+        language_for_tag, language_tag, pause_title, task_toggle_title, tutor_mode_for_tag, tutor_tag,
+        update_title,
     };
 
     #[test]
@@ -453,6 +612,31 @@ mod tests {
         for tag in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, -1, -10, 100, isize::MIN, isize::MAX] {
             assert_eq!(tutor_mode_for_tag(tag), None, "{tag}");
         }
+    }
+
+    #[test]
+    fn each_language_has_its_own_tag_and_reads_back() {
+        for language in Language::ALL {
+            let tag = language_tag(language);
+            assert_eq!(language_for_tag(tag), Some(language));
+            assert_eq!(tutor_mode_for_tag(tag), None);
+        }
+        for tag in [0, 1, 9, 10, 11, 12, 29, 99, -1] {
+            assert_eq!(language_for_tag(tag), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn display_tags_round_trip_without_colliding_with_other_menus() {
+        for slot in 0..16 {
+            let tag = display_tag(slot).expect("valid slot");
+            assert_eq!(display_slot_for_tag(tag), Some(slot));
+            assert_eq!(tutor_mode_for_tag(tag), None);
+            assert_eq!(language_for_tag(tag), None);
+        }
+        assert_eq!(display_tag(16), None);
+        assert_eq!(display_slot_for_tag(49), None);
+        assert_eq!(display_slot_for_tag(66), None);
     }
 
     #[test]
