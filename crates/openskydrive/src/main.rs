@@ -17,6 +17,8 @@ mod doctor;
 mod gate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod key_store;
+#[cfg(target_os = "linux")]
+mod kwin_frontmost;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "linux")]

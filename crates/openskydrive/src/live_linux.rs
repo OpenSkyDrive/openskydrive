@@ -143,16 +143,20 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         anyhow::bail!("--say starts a request at once, so it cannot be used with --wake-word");
     }
 
-    // On Wayland the protected-app guard cannot be enforced: a PipeWire screencast
-    // stream cannot exclude windows, so a password manager or system password prompt
-    // that is visible may appear in pictures. Warn the person once at session start.
+    // The KWin bridge can refuse input when a protected app is frontmost, but a
+    // PipeWire screencast stream cannot exclude windows, so a password manager or
+    // system password prompt that is visible may still appear in pictures. Warn
+    // the person once at session start.
     if is_running_on_wayland() {
         tracing::warn!(
-            "running on Wayland: protected-app detection is unavailable, so a password \
-             manager or system password prompt that is visible may appear in pictures. \
-             Close sensitive apps before starting a session."
+            "running on Wayland: the KWin frontmost guard can refuse input when a password \
+             manager is frontmost, but a PipeWire screencast stream cannot exclude windows, \
+             so a password manager or system password prompt that is visible may appear in \
+             pictures. Close sensitive apps before starting a session."
         );
     }
+    // Start the KWin frontmost bridge before the worker can take any risky action.
+    crate::kwin_frontmost::start();
 
     // Linux has no display configuration to read, so the picture is `picture_width`
     // pixels wide and 16:9 tall; the first capture reports the real size.
@@ -474,22 +478,21 @@ fn open_sink(backend: InputBackend, picture: (u32, u32)) -> anyhow::Result<Sessi
     }
 }
 
-/// The name of the frontmost app when it is one that holds secrets.
-///
-/// Linux has no accessibility inspector for the frontmost app, so this always reports
-/// unknown; the protected-app guard is the one accepted gap for v1.
+/// The frontmost app id when the KWin bridge is healthy and a window is
+/// active. The bridge reports the Wayland app id, not a display name.
 fn protected_frontmost_app() -> Option<String> {
-    None
+    crate::kwin_frontmost::protected_frontmost_app()
 }
 
-/// Refuses to go on while an app that holds secrets is frontmost.
-///
-/// Linux has no accessibility API to detect the frontmost app, so we cannot
-/// verify that an app holding secrets is not frontmost. Fail closed: refuse
-/// every risky action rather than silently allowing it. Screen capture is a
-/// separate, documented limitation (see SECURITY.md).
+/// The frontmost app id for the result, when the bridge is healthy.
+fn frontmost_app_name() -> Option<String> {
+    crate::kwin_frontmost::frontmost_app_name()
+}
+
+/// Refuses to go on while an app that holds secrets is frontmost. Fails closed
+/// when the KWin bridge is unhealthy or has not reported a window yet.
 fn refuse_protected_app() -> Result<(), String> {
-    Err("protected-app detection is unavailable on Linux; risky actions are refused".to_owned())
+    crate::kwin_frontmost::refuse_protected_app()
 }
 
 impl Conductor {
@@ -508,7 +511,7 @@ impl Conductor {
     }
 }
 
-/// The Linux platform hooks: no protected-app detection, so risky actions are refused.
+/// The Linux platform hooks: the KWin frontmost bridge feeds the guard.
 struct LinuxHooks;
 
 impl crate::live_shared::SessionHooks for LinuxHooks {
@@ -520,6 +523,12 @@ impl crate::live_shared::SessionHooks for LinuxHooks {
     }
     fn refuse_protected_app() -> Result<(), String> {
         crate::live_linux::refuse_protected_app()
+    }
+    fn protected_frontmost_app() -> Option<String> {
+        crate::kwin_frontmost::protected_frontmost_app()
+    }
+    fn frontmost_app_name() -> Option<String> {
+        crate::kwin_frontmost::frontmost_app_name()
     }
     fn preflight_aim() -> Result<(), String> {
         Err("aimed actions are not available on Linux".to_owned())
@@ -611,12 +620,12 @@ mod tests {
 
     #[test]
     fn refuse_protected_app_fails_closed_on_linux() {
-        // Protected-app detection is unavailable on Linux, so every risky action
-        // must be refused rather than silently allowed.
+        // With no KWin bridge/frontmost report, every risky action must be
+        // refused rather than silently allowed.
         assert!(refuse_protected_app().is_err());
         assert_eq!(
-            refuse_protected_app().expect_err("protected app should be an error"),
-            "protected-app detection is unavailable on Linux; risky actions are refused"
+            refuse_protected_app().expect_err("frontmost detection should be an error"),
+            "frontmost detection is unavailable; risky actions are refused"
         );
     }
 

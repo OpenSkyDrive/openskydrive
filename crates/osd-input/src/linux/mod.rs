@@ -6,7 +6,6 @@
 //! setup script and udev rule). The executor is unchanged; it only sees the
 //! trait.
 
-pub mod frontmost;
 pub mod keymap;
 pub mod physical;
 pub mod portal;
