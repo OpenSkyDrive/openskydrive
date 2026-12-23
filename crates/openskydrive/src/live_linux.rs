@@ -533,6 +533,47 @@ impl crate::live_shared::SessionHooks for LinuxHooks {
     fn preflight_aim() -> Result<(), String> {
         Err("aimed actions are not available on Linux".to_owned())
     }
+    fn inspect(geometry: PictureGeometry) -> Result<String, String> {
+        crate::live_linux::inspect(geometry)
+    }
+}
+
+/// Reads the front window as text for the `inspect` command.
+///
+/// The KWin guard refuses protected apps and fails closed when it is not ready; AT-SPI
+/// then supplies the window and its controls. The geometry is the session's, so the frames
+/// in the text are in picture pixels.
+pub(crate) fn inspect(geometry: PictureGeometry) -> Result<String, String> {
+    crate::kwin_frontmost::refuse_protected_app().map_err(|error| error.to_string())?;
+    let app_id = crate::kwin_frontmost::frontmost_app_name().ok_or_else(|| {
+        "the KWin frontmost guard is not ready; enable the OpenSkyDrive KWin script or start a session"
+            .to_owned()
+    })?;
+    let snapshot = osd_inspect::linux::snapshot_for_app(&app_id).map_err(|error| error.to_string())?;
+    Ok(osd_inspect::render(&snapshot, to_picture(geometry), osd_inspect::RenderLimits::default()))
+}
+
+/// Converts a screen frame to picture pixels, clipped to the picture, or `None` when it
+/// lies outside it.
+fn to_picture(geometry: PictureGeometry) -> impl Fn(osd_inspect::Frame) -> Option<[i64; 4]> {
+    move |frame| {
+        let top_left = geometry.to_picture(ScreenPoint { x: frame.x, y: frame.y });
+        let bottom_right =
+            geometry.to_picture(ScreenPoint { x: frame.x + frame.width, y: frame.y + frame.height });
+        if bottom_right.x <= 0.0
+            || bottom_right.y <= 0.0
+            || top_left.x >= geometry.width
+            || top_left.y >= geometry.height
+        {
+            return None;
+        }
+        Some([
+            top_left.x.max(0.0).round() as i64,
+            top_left.y.max(0.0).round() as i64,
+            bottom_right.x.min(geometry.width).round() as i64,
+            bottom_right.y.min(geometry.height).round() as i64,
+        ])
+    }
 }
 
 /// Refuses a key chord that is risky by itself (sending, deleting and so on): Linux has
@@ -732,12 +773,11 @@ fn linux_pre_execute(
         );
         executor.sink_mut().set_picture_size(picture);
     }
-    if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect) {
+    if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_)) {
         // Opening apps and web addresses and arranging windows needs the frontmost app;
-        // inspect needs one that can be outlined.
+        // inspect is handled separately and reads the same frontmost window through AT-SPI.
         return Some(Err(
-            "opening apps, opening web addresses, arranging windows and inspect are not available on Linux"
-                .to_owned(),
+            "opening apps, opening web addresses and arranging windows are not available on Linux".to_owned(),
         ));
     }
     if matches!(command, Command::Text(_)) {

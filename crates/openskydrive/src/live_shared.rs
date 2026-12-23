@@ -669,6 +669,11 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
             log.request_zoom(*point);
             return Ok(());
         }
+        if matches!(command, Command::Inspect) {
+            let text = H::inspect(self.geometry())?;
+            log.add_note(&text);
+            return Ok(());
+        }
         if let Some(result) = (self.pre)(self, command, turn, log, capturer) {
             return result;
         }
@@ -881,6 +886,12 @@ pub(crate) trait SessionHooks {
     /// The frontmost app's name for the result, when the platform can tell it.
     fn frontmost_app_name() -> Option<String> {
         None
+    }
+    /// Reads the front window as text for `inspect`.
+    ///
+    /// The default refuses; the platform that can read the interface overrides it.
+    fn inspect(_geometry: PictureGeometry) -> Result<String, String> {
+        Err("inspect is not available".to_owned())
     }
     /// Ends the session if the main display changed since it was set up.
     fn exit_if_display_changed<S: EventSink>(
