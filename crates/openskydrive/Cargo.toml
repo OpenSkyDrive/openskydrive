@@ -6,8 +6,8 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-# Lints come from the workspace. `osd-inspect` is macOS-only (the runner and
-# tutor read accessibility), so it is not a dependency on Linux.
+# Lints come from the workspace. `osd-inspect` backs the macOS runner and the Linux
+# AT-SPI reader, so it is a dependency on both platforms.
 [lints]
 workspace = true
 
@@ -40,3 +40,4 @@ security-framework = "3.7.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "6", features = ["crypto-rust"] }
 zbus = "5"
+osd-inspect = { version = "0.1.0", path = "../osd-inspect" }
