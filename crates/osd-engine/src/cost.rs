@@ -12,8 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// the bill.
 pub const PRICES_CHECKED: &str = "2026-12";
 
-/// The model that writes down what the person says.
-pub const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
+pub use crate::protocol::TRANSCRIPTION_MODEL;
 
 /// Tokens used by one request, as the service reported them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +50,13 @@ struct ReplyPrices {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+struct TranscriptionPrices {
+    audio_in: f64,
+    text_in: f64,
+    text_out: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct TextPrices {
     input: f64,
     cached_input: f64,
@@ -69,6 +75,10 @@ fn reply_prices(model: &str) -> Option<ReplyPrices> {
         audio_out: 64.0,
     })
 }
+
+/// The prices of [`TRANSCRIPTION_MODEL`], the only transcription model the app uses.
+const TRANSCRIPTION_PRICES: TranscriptionPrices =
+    TranscriptionPrices { audio_in: 3.0, text_in: 1.25, text_out: 5.0 };
 
 fn text_prices(model: &str) -> Option<TextPrices> {
     is_model(model, "gpt-6-luna").then_some(TextPrices { input: 0.1, cached_input: 0.01, output: 0.5 })
@@ -107,7 +117,12 @@ pub fn price(model: &str, usage: &Usage) -> Option<f64> {
             )
         }
         Usage::Transcription(TranscriptionUsage { audio_in, text_in, text_out }) => {
-            Some(per_million(audio_in, 3.0) + per_million(text_in, 1.25) + per_million(text_out, 5.0))
+            let prices = TRANSCRIPTION_PRICES;
+            Some(
+                per_million(audio_in, prices.audio_in)
+                    + per_million(text_in, prices.text_in)
+                    + per_million(text_out, prices.text_out),
+            )
         }
         Usage::Text(TextUsage { input, cached_input, output }) => {
             let prices = text_prices(model)?;

@@ -8,6 +8,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
+/// The model that writes down what the person says. The cost meter prices its usage by this
+/// name too, so the two cannot drift apart.
+pub const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
+
 /// The voices of the realtime model, in the order the menu lists them: the two newest first.
 pub const VOICES: [&str; 10] =
     ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"];
@@ -169,7 +173,7 @@ pub fn session_update(settings: &SessionSettings) -> Value {
             "audio": {
                 "input": {
                     "format": format,
-                    "transcription": { "model": "gpt-4o-mini-transcribe", "language": "en" },
+                    "transcription": { "model": TRANSCRIPTION_MODEL, "language": "en" },
                     // Filters room noise before speech detection sees it; "far_field" is the
                     // setting for a laptop or room microphone.
                     "noise_reduction": { "type": "far_field" },
