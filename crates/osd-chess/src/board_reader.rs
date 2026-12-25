@@ -208,31 +208,77 @@ mod tests {
     const GREEN: Theme =
         Theme { plain: [[235, 236, 208], [115, 149, 82]], marked: [[245, 246, 130], [185, 202, 67]] };
 
-    /// A picture of `board`: pieces as discs with an outline, `marked` squares highlighted.
-    fn paint(board: &Board, marked: &str, theme: &Theme, is_flipped: bool) -> Vec<u8> {
-        let mut data = vec![40u8; WIDTH * WIDTH * 4];
-        for square in Square::ALL {
-            let (file, rank) = (square as usize % 8, square as usize / 8);
-            let (column, row) = if is_flipped { (7 - file, rank) } else { (file, 7 - rank) };
+    /// What a plain `paint` leaves out.
+    #[derive(Default)]
+    struct Extras {
+        /// A square with the red glow a site puts behind a king in check.
+        glow: Option<Square>,
+        /// A piece between squares: its colour, then its column and row in the picture.
+        sliding: Option<(Color, f64, f64)>,
+    }
+
+    /// The colour of a piece's disc at `from_middle` squares from its middle, if it
+    /// reaches that far.
+    fn disc(piece: Color, from_middle: f64) -> Option<[u8; 3]> {
+        match piece {
+            Color::White if from_middle < 0.25 => Some([249, 249, 249]),
+            Color::White if from_middle < 0.29 => Some([30, 30, 30]),
+            Color::Black if from_middle < 0.04 => Some([236, 236, 236]),
+            Color::Black if from_middle < 0.29 => Some([87, 84, 82]),
+            _ => None,
+        }
+    }
+
+    /// lichess's check mark: solid red in the middle, gone near the corners.
+    fn glow_over(under: [u8; 3], from_middle: f64) -> [u8; 3] {
+        // As a share of the way from the middle to a corner.
+        let reach = from_middle / std::f64::consts::FRAC_1_SQRT_2;
+        let alpha = ((0.89 - reach) / (0.89 - 0.25)).clamp(0.0, 1.0);
+        let mix = |red: f64, below: u8| (red * alpha + f64::from(below) * (1.0 - alpha)).round() as u8;
+        [mix(231.0, under[0]), mix(0.0, under[1]), mix(0.0, under[2])]
+    }
+
+    /// A picture `width` pixels square with `board` drawn at `at`.
+    fn paint_at(
+        board: &Board,
+        marked: &str,
+        theme: &Theme,
+        is_flipped: bool,
+        (at, width): (&BoardBox, usize),
+        extras: &Extras,
+    ) -> Vec<u8> {
+        let mut data = vec![40u8; width * width * 4];
+        let side = at.size / 8.0;
+        for (index, pixel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = ((index % width) as f64 - at.left) / side;
+            let y = ((index / width) as f64 - at.top) / side;
+            if !(0.0..8.0).contains(&x) || !(0.0..8.0).contains(&y) {
+                continue;
+            }
+            let (column, row) = (x as usize, y as usize);
+            let (file, rank) = if is_flipped { (7 - column, row) } else { (column, 7 - row) };
+            let square = Square::index(rank * 8 + file);
             let is_marked = marked.split_whitespace().any(|name| name == square.to_string());
             let colours = if is_marked { theme.marked } else { theme.plain };
-            for y in 0..SIDE {
-                for x in 0..SIDE {
-                    let middle = (SIDE / 2) as f64;
-                    let from_middle = (x as f64 - middle).hypot(y as f64 - middle) / SIDE as f64;
-                    let colour = match board.color_on(square) {
-                        Some(Color::White) if from_middle < 0.25 => [249, 249, 249],
-                        Some(Color::White) if from_middle < 0.29 => [30, 30, 30],
-                        Some(Color::Black) if from_middle < 0.04 => [236, 236, 236],
-                        Some(Color::Black) if from_middle < 0.29 => [87, 84, 82],
-                        _ => colours[(column + row) % 2],
-                    };
-                    let start = ((MARGIN + row * SIDE + y) * WIDTH + MARGIN + column * SIDE + x) * 4;
-                    data[start..start + 3].copy_from_slice(&colour);
-                }
+            let from_middle = (x.fract() - 0.5).hypot(y.fract() - 0.5);
+            let mut colour = colours[(column + row) % 2];
+            if extras.glow == Some(square) {
+                colour = glow_over(colour, from_middle);
             }
+            if let Some(piece) = board.color_on(square) {
+                colour = disc(piece, from_middle).unwrap_or(colour);
+            }
+            if let Some((piece, across, down)) = extras.sliding {
+                colour = disc(piece, (x - across - 0.5).hypot(y - down - 0.5)).unwrap_or(colour);
+            }
+            pixel[..3].copy_from_slice(&colour);
         }
         data
+    }
+
+    /// A picture of `board`: pieces as discs with an outline, `marked` squares highlighted.
+    fn paint(board: &Board, marked: &str, theme: &Theme, is_flipped: bool) -> Vec<u8> {
+        paint_at(board, marked, theme, is_flipped, (&BOARD, WIDTH), &Extras::default())
     }
 
     fn picture(data: &[u8]) -> Picture<'_> {
@@ -387,5 +433,91 @@ mod tests {
         let mut covered = reading(&board, "");
         covered.squares[Square::F3 as usize] = Some(Color::Black);
         assert_eq!(covered.contradictions(&board, own), [Square::F3]);
+    }
+
+    #[test]
+    fn castling_and_en_passant_are_followed_from_either_side() {
+        let cases = [
+            ("d4 d5 Nc3 Nc6 Bf4 Bf5 Qd2 Qd7", "O-O-O", "O-O-O"),
+            ("e4 a6 e5 d5", "exd6", "cxd6"),
+            ("e4 a6 e5", "d5", "exd6"),
+            ("e4 e5 Nf3 Nc6 Bc4 Bc5 c3", "Nf6", "O-O"),
+        ];
+        for is_flipped in [false, true] {
+            for (start, own, reply) in cases {
+                let board = after(&Board::default(), start);
+                let own_move = mv(&board, own);
+                let made = after(&board, own);
+                let replied = after(&made, reply);
+                let seen = |position: &Board| {
+                    let data = paint(position, "", &BROWN, is_flipped);
+                    let reading = read(&picture(&data), &BOARD, is_flipped).expect("a reading");
+                    reading.after_move(&board, own_move)
+                };
+                assert_eq!(seen(&board), MoveReading::NotMade, "{own}, flipped {is_flipped}");
+                assert_eq!(seen(&made), MoveReading::Made, "{own}, flipped {is_flipped}");
+                assert_eq!(
+                    seen(&replied),
+                    MoveReading::Replied(mv(&made, reply)),
+                    "{own} {reply}, flipped {is_flipped}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_king_is_read_over_the_glow_of_a_check() {
+        // White's king on e1 after Qh4+, black's on e8 after Bb5+.
+        let cases = [("e4 e5 f4 Qh4+", Square::E1), ("e4 d6 Bb5+", Square::E8)];
+        for (moves, king) in cases {
+            let board = after(&Board::default(), moves);
+            for theme in [BROWN, GREEN] {
+                for is_flipped in [false, true] {
+                    let extras = Extras { glow: Some(king), ..Extras::default() };
+                    let data = paint_at(&board, "", &theme, is_flipped, (&BOARD, WIDTH), &extras);
+                    let reading = read(&picture(&data), &BOARD, is_flipped).expect("a reading");
+                    assert_eq!(reading.differences(&board), Vec::new(), "{moves}, flipped {is_flipped}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boards_of_other_sizes_at_fractional_positions_are_read() {
+        let board = after(&Board::default(), "e4 d5 exd5 Qxd5 Nc3 Qa5 Nf3");
+        for side in [40.0, 47.25, 63.5, 96.0, 120.0] {
+            let at = BoardBox { left: 20.4, top: 20.7, size: side * 8.0 };
+            let width = at.size as usize + 40;
+            for is_flipped in [false, true] {
+                let data = paint_at(&board, "f3 g1", &GREEN, is_flipped, (&at, width), &Extras::default());
+                let shot = Picture {
+                    width,
+                    height: width,
+                    bytes_per_pixel: 4,
+                    bytes_per_row: width * 4,
+                    data: &data,
+                };
+                let reading = read(&shot, &at, is_flipped).expect("a reading");
+                assert_eq!(reading.differences(&board), Vec::new(), "side {side}, flipped {is_flipped}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_piece_halfway_between_squares_is_not_taken_for_a_move() {
+        let board = Board::default();
+        let own = mv(&board, "e4");
+        let made = after(&board, "e4");
+        // The reply's pawn is drawn apart from the board, on its way from e7 to e6.
+        let without_pawn = made.to_string().replacen("pppppppp", "pppp1ppp", 1);
+        let without_pawn = Board::from_fen(&without_pawn, false).expect("fen");
+        let at_row = |row: f64| {
+            let extras = Extras { sliding: Some((Color::Black, 4.0, row)), ..Extras::default() };
+            let data = paint_at(&without_pawn, "", &BROWN, false, (&BOARD, WIDTH), &extras);
+            read(&picture(&data), &BOARD, false).expect("a reading").after_move(&board, own)
+        };
+        assert_eq!(at_row(1.25), MoveReading::Made);
+        assert_eq!(at_row(1.5), MoveReading::Unclear);
+        assert_eq!(at_row(1.75), MoveReading::Replied(mv(&made, "e6")));
     }
 }
