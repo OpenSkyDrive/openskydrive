@@ -476,7 +476,9 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         // lookup was given, so they are dropped when the person has since moved the mouse or
         // a protected app came up.
         let pointer_after = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
-        if batch::has_pointer_drifted(Some(pointer_before), pointer_after) {
+        if self.shared.has_person_moved_pointer.load(Ordering::SeqCst)
+            || batch::has_pointer_drifted(Some(pointer_before), pointer_after)
+        {
             return Err(batch::MOUSE_MOVED.to_owned());
         }
         H::refuse_protected_app()?;
