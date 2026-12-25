@@ -22,6 +22,7 @@ use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
 use crate::task_words;
 use crate::tutor_setting;
+use crate::voice_setting;
 use crate::waiting;
 use anyhow::Context;
 use core_graphics::display::CGDisplay;
@@ -407,13 +408,13 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             Err(error) => tracing::warn!(%error, "no session log will be written"),
         }
     }
+    let voice = options.voice.clone().unwrap_or_else(voice_setting::load);
     session_log::record(
         "start",
         &format!(
-            "version {} model {} voice {} picture {width}x{height} audio {} wake word {}",
+            "version {} model {} voice {voice} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
             options.model,
-            options.voice,
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
         ),
@@ -584,16 +585,20 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         model: options.model.clone(),
         settings: SessionSettings {
             instructions: model_instructions,
-            voice: options.voice.clone(),
+            voice: voice.clone(),
             tools,
             is_text_only: false,
         },
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
     };
+    // The voice chosen last, read again before each renewed session so a choice made in the
+    // menu outlives the connection it was made in.
+    let chosen_voice = Arc::new(Mutex::new(voice));
     spawn_network(
         config,
         shared.reply_mode.clone(),
+        Arc::clone(&chosen_voice),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
         !options.exit_when_idle,
@@ -750,6 +755,31 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             task_shown_at_open: std::cell::Cell::new(crate::status_item::TaskShown::None),
+            current_voice: Box::new({
+                let chosen_voice = Arc::clone(&chosen_voice);
+                move || lock_voice(&chosen_voice).clone()
+            }),
+            on_voice: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move |voice| {
+                    {
+                        let mut chosen = lock_voice(&chosen_voice);
+                        if *chosen == voice {
+                            return;
+                        }
+                        voice.clone_into(&mut chosen);
+                    }
+                    session_log::record("voice", voice);
+                    // The voice is read again while saves are held, so the file ends with the
+                    // latest choice even when two saves meet.
+                    if let Err(error) = voice_setting::save(|| lock_voice(&chosen_voice).clone()) {
+                        tracing::warn!(%error, "could not remember the voice");
+                    }
+                    // The voice cannot change during a session, so a new one starts at the next
+                    // quiet moment, with the recent conversation carried over.
+                    shared.send(EngineInput::Renew);
+                }
+            }),
             task_line: Box::new({
                 let shared = Arc::clone(&menu_shared);
                 move || osd_engine::task_hud::hud(&shared.task(), shared.now()).map(|hud| hud.line)
@@ -1157,9 +1187,14 @@ fn spawn_screen_watch(
 /// Runs the connection on its own thread. When a session ends by itself (the service's
 /// time limit, a dropped network) a new one is started on the same channels; the process
 /// exits when the app closes its side or the connection keeps failing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the two choices read before each session sit beside the channels as plain arguments"
+)]
 fn spawn_network(
     config: RealtimeConfig,
     reply_mode: SharedReplyMode,
+    chosen_voice: Arc<Mutex<String>>,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
     executor: SharedExecutor,
@@ -1195,13 +1230,16 @@ fn spawn_network(
             // ahead of the notice that it ended.
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
+            let mut config = config.clone();
+            config.settings.voice.clone_from(&lock_voice(&chosen_voice));
             let result = runtime.block_on(osd_engine::realtime::run_session(
-                config.clone(),
+                config,
                 reply_mode.clone(),
                 &mut inputs,
                 &mut on_event,
             ));
-            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
+            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit | SessionEnd::Renewed));
+            let is_requested = matches!(result, Ok(SessionEnd::Renewed));
             let reason = match result {
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
@@ -1209,6 +1247,7 @@ fn spawn_network(
                     stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
+                Ok(SessionEnd::Renewed) => "a new session was asked for".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 // A service message can quote part of a refused key.
                 Err(error) => batch::without_key(&error.to_string()),
@@ -1219,13 +1258,7 @@ fn spawn_network(
             } else {
                 failures += 1;
             }
-            // A session that never worked is a setup problem (a bad key, no network): retrying
-            // would only delay the message.
-            let delay = match (should_renew, is_planned, has_worked) {
-                (false, _, _) | (true, false, false) => None,
-                (true, true, _) => Some(Duration::ZERO),
-                (true, false, true) => batch::reconnect_delay(failures),
-            };
+            let delay = next_session_delay(should_renew || is_requested, is_planned, has_worked, failures);
             let Some(delay) = delay else {
                 session_log::record("error", &format!("session failed: {reason}"));
                 tracing::error!(reason, "session failed");
@@ -2051,6 +2084,29 @@ fn print_line(speaker: &str, text: &str) {
     let text: String = text.chars().filter(|character| !character.is_control()).collect();
     // A closed stdout only loses the transcript.
     let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
+}
+
+/// How long to wait before the next session, or `None` to end. `may_renew` is false in a
+/// scripted run, except after a renewal the app itself asked for (a new voice), which must go
+/// on: ending there would fail the run. A session that never worked is a setup problem (a bad
+/// key, no network): retrying would only delay the message.
+fn next_session_delay(
+    may_renew: bool,
+    is_planned: bool,
+    has_worked: bool,
+    failures: u32,
+) -> Option<Duration> {
+    match (may_renew, is_planned, has_worked) {
+        (false, _, _) | (true, false, false) => None,
+        (true, true, _) => Some(Duration::ZERO),
+        (true, false, true) => batch::reconnect_delay(failures),
+    }
+}
+
+/// Locks the voice chosen last. Each change is complete when made, so a panic elsewhere
+/// cannot leave it half done, and a poisoned lock is safe to use.
+fn lock_voice(voice: &Mutex<String>) -> MutexGuard<'_, String> {
+    voice.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What `find` needs to ask a vision model where things are.
@@ -4045,6 +4101,18 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_requested_renewal_goes_on_at_once_and_other_ends_follow_the_run() {
+        // A new voice in a scripted run: `may_renew` is true for it, and it starts at once.
+        assert_eq!(next_session_delay(true, true, true, 0), Some(Duration::ZERO));
+        // Any other end of a scripted run ends it.
+        assert_eq!(next_session_delay(false, true, true, 0), None);
+        assert_eq!(next_session_delay(false, false, true, 1), None);
+        // A session that never worked is not retried; one that did is, after a delay.
+        assert_eq!(next_session_delay(true, false, false, 1), None);
+        assert!(next_session_delay(true, false, true, 1).is_some_and(|delay| delay > Duration::ZERO));
     }
 
     fn test_shared() -> Shared {

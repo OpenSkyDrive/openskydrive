@@ -1,6 +1,6 @@
 //! The menu-bar item: shows that a session is running, and whether listening is paused, and
-//! offers Pause, Quit and switches for the assistant's cursor and for spoken replies, and the
-//! tutor mode. When a newer version is known, a line in the menu says so.
+//! offers Pause, Quit, switches for the assistant's cursor and for spoken replies, the tutor
+//! mode and the choice of its voice. When a newer version is known, a line in the menu says so.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -11,6 +11,7 @@ use objc2_app_kit::{
     NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer, NSURL, ns_string};
+use osd_engine::protocol::VOICES;
 use osd_engine::tutor_mode::TutorMode;
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
@@ -68,6 +69,10 @@ pub fn tutor_mode_for_tag(tag: isize) -> Option<TutorMode> {
 pub fn cost_title(summary: &str) -> String {
     format!("Estimated API cost since start: {summary} (prices of {})", osd_engine::cost::PRICES_CHECKED)
 }
+
+/// The tag of the first voice in the Voice submenu; the others follow in the order of
+/// [`VOICES`].
+const FIRST_VOICE_TAG: isize = 200;
 
 /// What the menu shows of the task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +146,10 @@ pub struct Actions {
     pub newer_version: Arc<OnceLock<String>>,
     /// The cost of the API use so far, for the menu, such as `$0.042`.
     pub cost: Box<dyn Fn() -> String>,
+    /// The voice the assistant speaks with now; the tick in the Voice submenu follows it.
+    pub current_voice: Box<dyn Fn() -> String>,
+    /// Switches to another voice, from the next session on.
+    pub on_voice: Box<dyn Fn(&str)>,
 }
 
 define_class!(
@@ -198,6 +207,18 @@ define_class!(
             let Some(mode) = tutor_mode_for_tag(item.tag()) else { return };
             // The ticks are set again from the mode each time the menu opens.
             (self.ivars().on_tutor_mode)(mode);
+        }
+
+        #[unsafe(method(chooseVoice:))]
+        fn choose_voice(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(voice) = voice_for_tag(item.tag()) else { return };
+            // SAFETY: the item belongs to the Voice submenu, which the menu-bar item keeps alive
+            // while its items can be chosen.
+            if let Some(menu) = unsafe { item.menu() } {
+                tick_voice(&menu, voice);
+            }
+            (self.ivars().on_voice)(voice);
         }
 
         #[unsafe(method(toggleTask:))]
@@ -362,6 +383,21 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     tick_tutor_mode(&modes, (target.ivars().tutor_mode)());
     tutor.setSubmenu(Some(&modes));
     menu.addItem(&tutor);
+    let voices = NSMenu::new(mtm);
+    voices.setAutoenablesItems(false);
+    for (index, voice) in VOICES.into_iter().enumerate() {
+        let choice =
+            menu_item(mtm, &NSString::from_str(&voice_title(voice)), Some(sel!(chooseVoice:)), &target);
+        choice.setTag(voice_tag(index));
+        voices.addItem(&choice);
+    }
+    // The voice changes only here, so the ticks set now and on each choice stay right.
+    tick_voice(&voices, &(target.ivars().current_voice)());
+    let voice = menu_item(mtm, ns_string!("Voice"), None, &target);
+    voice.setSubmenu(Some(&voices));
+    // Without audio nothing is spoken, so a new voice would only force a reconnect.
+    voice.setEnabled(target.ivars().can_speak);
+    menu.addItem(&voice);
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);
@@ -397,6 +433,32 @@ fn tick_tutor_mode(submenu: &NSMenu, mode: TutorMode) {
     }
 }
 
+/// The tag of the voice at `index` in [`VOICES`].
+fn voice_tag(index: usize) -> isize {
+    FIRST_VOICE_TAG + isize::try_from(index).unwrap_or(0)
+}
+
+/// The voice whose menu item has `tag`.
+fn voice_for_tag(tag: isize) -> Option<&'static str> {
+    let index = usize::try_from(tag.checked_sub(FIRST_VOICE_TAG)?).ok()?;
+    VOICES.get(index).copied()
+}
+
+/// A voice's name as the menu shows it: `marin` becomes `Marin`.
+fn voice_title(voice: &str) -> String {
+    let mut letters = voice.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// Ticks `voice` in the Voice submenu and clears the others.
+fn tick_voice(menu: &NSMenu, voice: &str) {
+    for (index, name) in VOICES.into_iter().enumerate() {
+        if let Some(item) = menu.itemWithTag(voice_tag(index)) {
+            item.setState(tick(name == voice));
+        }
+    }
+}
+
 /// The tick beside a menu item that is switched on.
 fn tick(is_on: bool) -> NSControlStateValue {
     if is_on { NSControlStateValueOn } else { NSControlStateValueOff }
@@ -425,8 +487,8 @@ fn menu_item(
 #[cfg(test)]
 mod tests {
     use super::{
-        TaskShown, TutorMode, cost_title, icon_title, pause_title, task_toggle_title, tutor_mode_for_tag,
-        tutor_tag, update_title,
+        TaskShown, TutorMode, VOICES, cost_title, icon_title, pause_title, task_toggle_title,
+        tutor_mode_for_tag, tutor_tag, update_title, voice_for_tag, voice_tag, voice_title,
     };
 
     #[test]
@@ -458,6 +520,17 @@ mod tests {
     #[test]
     fn the_cost_line_shows_the_summary_and_when_the_prices_are_from() {
         assert_eq!(cost_title("$0.042"), "Estimated API cost since start: $0.042 (prices of 2026-12)");
+    }
+
+    #[test]
+    fn every_voice_has_its_own_tag_and_a_capitalised_title() {
+        for (index, voice) in VOICES.into_iter().enumerate() {
+            assert_eq!(voice_for_tag(voice_tag(index)), Some(voice));
+        }
+        assert_eq!(voice_for_tag(voice_tag(VOICES.len())), None);
+        assert_eq!(voice_for_tag(1), None);
+        assert_eq!(voice_title("marin"), "Marin");
+        assert_eq!(voice_title(""), "");
     }
 
     #[test]

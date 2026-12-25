@@ -163,6 +163,8 @@ impl Session {
                 self.is_sound_unanswered = false;
                 vec![protocol::audio_clear()]
             }
+            // The connection itself handles this; there is nothing to send.
+            EngineInput::Renew => Vec::new(),
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;
