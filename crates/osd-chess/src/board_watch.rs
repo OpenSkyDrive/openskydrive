@@ -149,7 +149,8 @@ pub struct Changes<'a> {
 /// `before` the move and at the `first` look after it.
 ///
 /// Where the pieces can be read, which the picture from before the move tells since the
-/// position is known, what stands on the squares decides. Where they cannot (an unusual
+/// position is known, what stands on the squares decides. One square away from the move may
+/// have read wrong then: it is left out. Where they cannot (an unusual
 /// piece set), the squares that changed do.
 pub fn reply_shown(
     before_own: &Board,
@@ -159,8 +160,9 @@ pub fn reply_shown(
     now: &BoardView,
     marked: &[Square],
 ) -> Reply {
-    if before.reading.shows(before_own) {
-        return match now.reading.after_move(before_own, own) {
+    if before.reading.contradictions(before_own, own).is_empty() {
+        let odd = before.reading.differences(before_own);
+        return match now.reading.after_move(before_own, own, &odd) {
             MoveReading::NotMade => Reply::NotMade,
             MoveReading::Made => Reply::NotYet,
             MoveReading::Replied(reply) => Reply::Seen(reply),

@@ -7,6 +7,7 @@
 //! move empties the square it leaves and puts its colour on the one it goes to.
 
 use crate::board_finder::{BoardBox, Picture};
+use crate::board_watch::squares_of;
 use crate::notation;
 use cozy_chess::{Board, Color, Move, Piece, Square};
 
@@ -150,27 +151,67 @@ impl Reading {
     }
 
     /// What the board shows of `own`, played in `before_own`, and of the reply to it. Only
-    /// for a board whose pieces can be read: see [`Self::shows`].
-    pub fn after_move(&self, before_own: &Board, own: Move) -> MoveReading {
-        if self.shows(before_own) {
+    /// for a board whose pieces can be read. `odd` are squares that read wrong before the
+    /// move already, which say nothing now.
+    ///
+    /// One more square may read wrong, such as under an arrow drawn since, as long as the
+    /// move or reply does not touch it and nothing else fits as well.
+    pub fn after_move(&self, before_own: &Board, own: Move, odd: &[Square]) -> MoveReading {
+        let unlike = |board: &Board| -> Vec<Square> {
+            self.differences(board).into_iter().filter(|square| !odd.contains(square)).collect()
+        };
+        let is_one_elsewhere = |unlike: &[Square], touched: &[Square]| match unlike {
+            [square] => !touched.contains(square),
+            _ => false,
+        };
+        let own_squares = squares_of(before_own, own);
+        let unlike_before = unlike(before_own);
+        if unlike_before.is_empty() || is_one_elsewhere(&unlike_before, &own_squares) {
             return MoveReading::NotMade;
         }
         let mut after_own = before_own.clone();
         if notation::play(&mut after_own, own).is_err() {
             return MoveReading::Unclear;
         }
-        if self.shows(&after_own) {
+        let unlike_after = unlike(&after_own);
+        // An opponent's piece that is gone may have moved to where it cannot be seen, and one
+        // that appeared may have come from a square left out.
+        let opponent = Some(after_own.side_to_move());
+        let is_sign_of_reply = |square: &Square| {
+            let (shown, expected) = (self.on(*square), after_own.color_on(*square));
+            (shown.is_none() && expected == opponent) || (shown == opponent && !odd.is_empty())
+        };
+        if unlike_after.is_empty()
+            || (is_one_elsewhere(&unlike_after, &own_squares) && !unlike_after.iter().any(is_sign_of_reply))
+        {
             return MoveReading::Made;
         }
-        let reply = notation::legal_moves(&after_own).into_iter().find(|reply| {
+        let (mut exact, mut near) = (Vec::new(), Vec::new());
+        for reply in notation::legal_moves(&after_own) {
             let mut after_reply = after_own.clone();
-            notation::play(&mut after_reply, *reply).is_ok() && self.shows(&after_reply)
-        });
-        // Promotions to different pieces look alike from here; the queen is nearly always it.
-        reply.map_or(MoveReading::Unclear, |reply| {
-            let queen = Move { promotion: Some(Piece::Queen), ..reply };
-            MoveReading::Replied(if reply.promotion.is_some() { queen } else { reply })
-        })
+            if notation::play(&mut after_reply, reply).is_err() {
+                continue;
+            }
+            // Promotions to different pieces look alike from here; the queen is nearly
+            // always it.
+            let promotion = reply.promotion.map(|_| Piece::Queen);
+            let reply = Move { promotion, ..reply };
+            let unlike_reply = unlike(&after_reply);
+            let fitting = if unlike_reply.is_empty() {
+                &mut exact
+            } else if is_one_elsewhere(&unlike_reply, &squares_of(&after_own, reply)) {
+                &mut near
+            } else {
+                continue;
+            };
+            if !fitting.contains(&reply) {
+                fitting.push(reply);
+            }
+        }
+        match (exact.as_slice(), near.as_slice()) {
+            ([reply], _) | ([], [reply]) => MoveReading::Replied(*reply),
+            _ => MoveReading::Unclear,
+        }
     }
 
     /// `squares` in words, as the board shows them: `b3 is empty, b6 has a black piece`.
@@ -344,17 +385,17 @@ mod tests {
             let own_move = mv(&board, own);
             let made = after(&board, own);
             let replied = after(&made, reply);
-            assert_eq!(reading(&board, "").after_move(&board, own_move), MoveReading::NotMade, "{own}");
-            assert_eq!(reading(&made, "").after_move(&board, own_move), MoveReading::Made, "{own}");
+            assert_eq!(reading(&board, "").after_move(&board, own_move, &[]), MoveReading::NotMade, "{own}");
+            assert_eq!(reading(&made, "").after_move(&board, own_move, &[]), MoveReading::Made, "{own}");
             assert_eq!(
-                reading(&replied, "").after_move(&board, own_move),
+                reading(&replied, "").after_move(&board, own_move, &[]),
                 MoveReading::Replied(mv(&made, reply)),
                 "{reply}"
             );
         }
         let board = Board::default();
         let elsewhere = after(&board, "d4 d5 c4");
-        assert_eq!(reading(&elsewhere, "").after_move(&board, mv(&board, "e4")), MoveReading::Unclear);
+        assert_eq!(reading(&elsewhere, "").after_move(&board, mv(&board, "e4"), &[]), MoveReading::Unclear);
     }
 
     #[test]
@@ -363,7 +404,7 @@ mod tests {
         let made = after(&board, "Ka4");
         let replied = after(&made, "g1=N");
         assert_eq!(
-            reading(&replied, "").after_move(&board, mv(&board, "Ka4")),
+            reading(&replied, "").after_move(&board, mv(&board, "Ka4"), &[]),
             MoveReading::Replied(mv(&made, "g1=Q"))
         );
     }
@@ -452,7 +493,7 @@ mod tests {
                 let seen = |position: &Board| {
                     let data = paint(position, "", &BROWN, is_flipped);
                     let reading = read(&picture(&data), &BOARD, is_flipped).expect("a reading");
-                    reading.after_move(&board, own_move)
+                    reading.after_move(&board, own_move, &[])
                 };
                 assert_eq!(seen(&board), MoveReading::NotMade, "{own}, flipped {is_flipped}");
                 assert_eq!(seen(&made), MoveReading::Made, "{own}, flipped {is_flipped}");
@@ -514,10 +555,47 @@ mod tests {
         let at_row = |row: f64| {
             let extras = Extras { sliding: Some((Color::Black, 4.0, row)), ..Extras::default() };
             let data = paint_at(&without_pawn, "", &BROWN, false, (&BOARD, WIDTH), &extras);
-            read(&picture(&data), &BOARD, false).expect("a reading").after_move(&board, own)
+            read(&picture(&data), &BOARD, false).expect("a reading").after_move(&board, own, &[])
         };
         assert_eq!(at_row(1.25), MoveReading::Made);
         assert_eq!(at_row(1.5), MoveReading::Unclear);
         assert_eq!(at_row(1.75), MoveReading::Replied(mv(&made, "e6")));
+    }
+
+    #[test]
+    fn one_square_drawn_over_after_the_move_does_not_end_the_watch() {
+        let board = Board::default();
+        let own = mv(&board, "e4");
+        let made = after(&board, "e4");
+        let with = |position: &Board, square: Square, shown: Option<Color>| {
+            let mut reading = reading(position, "");
+            reading.squares[square as usize] = shown;
+            reading.after_move(&board, own, &[])
+        };
+        // An arrow over an own piece, a badge on an empty square.
+        assert_eq!(with(&board, Square::A1, None), MoveReading::NotMade);
+        assert_eq!(with(&made, Square::A1, None), MoveReading::Made);
+        assert_eq!(with(&made, Square::H5, Some(Color::White)), MoveReading::Made);
+        let replied = after(&made, "e5");
+        assert_eq!(with(&replied, Square::A1, None), MoveReading::Replied(mv(&made, "e5")));
+        // A reply that lands under it is not guessed.
+        assert_eq!(with(&replied, Square::E5, None), MoveReading::Unclear);
+    }
+
+    #[test]
+    fn a_square_that_read_wrong_before_the_move_is_left_out() {
+        let board = Board::default();
+        let own = mv(&board, "e4");
+        let made = after(&board, "e4");
+        let seen = |position: &Board, hidden: Square| {
+            let mut reading = reading(position, "");
+            reading.squares[hidden as usize] = None;
+            reading.after_move(&board, own, &[hidden])
+        };
+        assert_eq!(seen(&board, Square::B8), MoveReading::NotMade);
+        assert_eq!(seen(&made, Square::B8), MoveReading::Made);
+        assert_eq!(seen(&after(&made, "e5"), Square::B8), MoveReading::Replied(mv(&made, "e5")));
+        // The hidden piece itself moves: only the knight on b8 reaches c6.
+        assert_eq!(seen(&after(&made, "Nc6"), Square::B8), MoveReading::Replied(mv(&made, "Nc6")));
     }
 }
