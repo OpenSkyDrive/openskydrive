@@ -1,5 +1,6 @@
-//! The menu-bar item: shows that a session is running and offers Stop, Quit and switches for
-//! the assistant's cursor and for spoken replies, and the tutor mode. When a newer version is known, a line in the menu says so.
+//! The menu-bar item: shows that a session is running, and whether listening is paused, and
+//! offers Pause, Quit, switches for the assistant's cursor and for spoken replies, the tutor
+//! mode and the choice of its voice. When a newer version is known, a line in the menu says so.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -9,13 +10,33 @@ use objc2_app_kit::{
     NSControlStateValue, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuDelegate, NSMenuItem,
     NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer, NSURL, ns_string};
+use osd_engine::protocol::VOICES;
 use osd_engine::tutor_mode::TutorMode;
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 /// Marks the menu line that tells of a newer version, so it can be found again.
 const UPDATE_ITEM_TAG: isize = 1;
+/// Marks the line that pauses or resumes listening.
+const PAUSE_ITEM_TAG: isize = 8;
+/// The first line of the menu while listening is paused.
+const PAUSED_HEADER: &str = "OpenSkyDrive is paused";
+
+/// How often the menu-bar icon checks whether listening is paused, in seconds.
+const ICON_REFRESH_SECONDS: f64 = 0.5;
+
+/// The title of the line that pauses or resumes listening.
+fn pause_title(is_paused: bool) -> &'static str {
+    if is_paused { "Resume Listening (Esc Esc)" } else { "Pause Listening (Esc Esc)" }
+}
+
+/// The menu-bar icon: a hollow circle while listening is paused, which is the only sign of a
+/// pause when the cursor is turned off.
+fn icon_title(is_paused: bool) -> &'static str {
+    if is_paused { "◌ OSD" } else { "◉ OSD" }
+}
+
 /// Marks the menu lines for the task.
 const TASK_TOGGLE_TAG: isize = 2;
 const TASK_STOP_TAG: isize = 3;
@@ -48,6 +69,10 @@ pub fn tutor_mode_for_tag(tag: isize) -> Option<TutorMode> {
 pub fn cost_title(summary: &str) -> String {
     format!("Estimated API cost since start: {summary} (prices of {})", osd_engine::cost::PRICES_CHECKED)
 }
+
+/// The tag of the first voice in the Voice submenu; the others follow in the order of
+/// [`VOICES`].
+const FIRST_VOICE_TAG: isize = 200;
 
 /// What the menu shows of the task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +120,10 @@ pub struct Actions {
     /// False when the session has no board or no lesson planner: the "Tutor" line is shown
     /// greyed out.
     pub can_tutor: bool,
-    /// Stop what the assistant is saying and doing; the session goes on.
+    /// Whether listening is paused.
+    pub is_paused: Box<dyn Fn() -> bool>,
+    /// Listening: stop what the assistant is saying and doing, and pause listening.
+    /// Paused: listen again. The session goes on either way.
     pub on_stop: Box<dyn Fn()>,
     /// End the session and the app.
     pub on_quit: Box<dyn Fn()>,
@@ -118,6 +146,10 @@ pub struct Actions {
     pub newer_version: Arc<OnceLock<String>>,
     /// The cost of the API use so far, for the menu, such as `$0.042`.
     pub cost: Box<dyn Fn() -> String>,
+    /// The voice the assistant speaks with now; the tick in the Voice submenu follows it.
+    pub current_voice: Box<dyn Fn() -> String>,
+    /// Switches to another voice, from the next session on.
+    pub on_voice: Box<dyn Fn(&str)>,
 }
 
 define_class!(
@@ -133,6 +165,19 @@ define_class!(
         #[unsafe(method(stop:))]
         fn stop(&self, _sender: Option<&AnyObject>) {
             (self.ivars().on_stop)();
+        }
+
+        /// Called by the icon's timer, whose user info is the menu-bar item.
+        #[unsafe(method(refreshIcon:))]
+        fn refresh_icon(&self, sender: Option<&AnyObject>) {
+            let Some(timer) = sender.and_then(|sender| sender.downcast_ref::<NSTimer>()) else { return };
+            let Some(info) = timer.userInfo() else { return };
+            let Some(item) = info.downcast_ref::<NSStatusItem>() else { return };
+            let Some(button) = item.button(self.mtm()) else { return };
+            let title = icon_title((self.ivars().is_paused)());
+            if button.title().to_string() != title {
+                button.setTitle(&NSString::from_str(title));
+            }
         }
 
         #[unsafe(method(toggleCursor:))]
@@ -162,6 +207,18 @@ define_class!(
             let Some(mode) = tutor_mode_for_tag(item.tag()) else { return };
             // The ticks are set again from the mode each time the menu opens.
             (self.ivars().on_tutor_mode)(mode);
+        }
+
+        #[unsafe(method(chooseVoice:))]
+        fn choose_voice(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(voice) = voice_for_tag(item.tag()) else { return };
+            // SAFETY: the item belongs to the Voice submenu, which the menu-bar item keeps alive
+            // while its items can be chosen.
+            if let Some(menu) = unsafe { item.menu() } {
+                tick_voice(&menu, voice);
+            }
+            (self.ivars().on_voice)(voice);
         }
 
         #[unsafe(method(toggleTask:))]
@@ -204,9 +261,14 @@ define_class!(
 
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
+            let is_paused = (self.ivars().is_paused)();
             if let Some(header) = menu.itemWithTag(HEADER_TAG) {
-                let line = (self.ivars().task_line)();
-                header.setTitle(&NSString::from_str(line.as_deref().unwrap_or(HEADER)));
+                let line = if is_paused { None } else { (self.ivars().task_line)() };
+                let fallback = if is_paused { PAUSED_HEADER } else { HEADER };
+                header.setTitle(&NSString::from_str(line.as_deref().unwrap_or(fallback)));
+            }
+            if let Some(item) = menu.itemWithTag(PAUSE_ITEM_TAG) {
+                item.setTitle(&NSString::from_str(pause_title(is_paused)));
             }
             if let Some(item) = menu.itemWithTag(REPLY_TAG) {
                 item.setState(tick((self.ivars().is_reply_spoken)()));
@@ -253,10 +315,13 @@ pub struct StatusItem {
     item: Retained<NSStatusItem>,
     // Menu items do not retain their target, so it is kept alive here.
     _target: Retained<MenuTarget>,
+    /// Keeps the icon in step with the pause; stopped when the item goes.
+    icon_timer: Retained<NSTimer>,
 }
 
 impl Drop for StatusItem {
     fn drop(&mut self) {
+        self.icon_timer.invalidate();
         NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
     }
 }
@@ -266,7 +331,7 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let target = MenuTarget::new(mtm, actions);
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
-        button.setTitle(ns_string!("◉ OSD"));
+        button.setTitle(&NSString::from_str(icon_title((target.ivars().is_paused)())));
     }
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
@@ -280,7 +345,14 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     cost.setEnabled(false);
     menu.addItem(&cost);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&menu_item(mtm, ns_string!("Stop (Esc Esc)"), Some(sel!(stop:)), &target));
+    let pause = menu_item(
+        mtm,
+        &NSString::from_str(pause_title((target.ivars().is_paused)())),
+        Some(sel!(stop:)),
+        &target,
+    );
+    pause.setTag(PAUSE_ITEM_TAG);
+    menu.addItem(&pause);
     // Hidden until a task is open; see `menu_needs_update`.
     let task_toggle = menu_item(mtm, ns_string!("Pause Task"), Some(sel!(toggleTask:)), &target);
     task_toggle.setTag(TASK_TOGGLE_TAG);
@@ -311,6 +383,21 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     tick_tutor_mode(&modes, (target.ivars().tutor_mode)());
     tutor.setSubmenu(Some(&modes));
     menu.addItem(&tutor);
+    let voices = NSMenu::new(mtm);
+    voices.setAutoenablesItems(false);
+    for (index, voice) in VOICES.into_iter().enumerate() {
+        let choice =
+            menu_item(mtm, &NSString::from_str(&voice_title(voice)), Some(sel!(chooseVoice:)), &target);
+        choice.setTag(voice_tag(index));
+        voices.addItem(&choice);
+    }
+    // The voice changes only here, so the ticks set now and on each choice stay right.
+    tick_voice(&voices, &(target.ivars().current_voice)());
+    let voice = menu_item(mtm, ns_string!("Voice"), None, &target);
+    voice.setSubmenu(Some(&voices));
+    // Without audio nothing is spoken, so a new voice would only force a reconnect.
+    voice.setEnabled(target.ivars().can_speak);
+    menu.addItem(&voice);
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);
@@ -321,7 +408,20 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     // The menu does not retain its delegate; `StatusItem` keeps the target alive.
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
-    StatusItem { item, _target: target }
+    let info: &AnyObject = &item;
+    // SAFETY: the target implements `refreshIcon:`, which expects the menu-bar item as the
+    // timer's user info, as given here. The timer runs on the main run loop, where both live,
+    // and it is invalidated when the `StatusItem` is dropped.
+    let icon_timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            ICON_REFRESH_SECONDS,
+            &target,
+            sel!(refreshIcon:),
+            Some(info),
+            true,
+        )
+    };
+    StatusItem { item, _target: target, icon_timer }
 }
 
 /// Ticks `mode`'s line in the "Tutor" submenu and unticks the others.
@@ -329,6 +429,32 @@ fn tick_tutor_mode(submenu: &NSMenu, mode: TutorMode) {
     for each in TutorMode::ALL {
         if let Some(line) = submenu.itemWithTag(tutor_tag(each)) {
             line.setState(tick(each == mode));
+        }
+    }
+}
+
+/// The tag of the voice at `index` in [`VOICES`].
+fn voice_tag(index: usize) -> isize {
+    FIRST_VOICE_TAG + isize::try_from(index).unwrap_or(0)
+}
+
+/// The voice whose menu item has `tag`.
+fn voice_for_tag(tag: isize) -> Option<&'static str> {
+    let index = usize::try_from(tag.checked_sub(FIRST_VOICE_TAG)?).ok()?;
+    VOICES.get(index).copied()
+}
+
+/// A voice's name as the menu shows it: `marin` becomes `Marin`.
+fn voice_title(voice: &str) -> String {
+    let mut letters = voice.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// Ticks `voice` in the Voice submenu and clears the others.
+fn tick_voice(menu: &NSMenu, voice: &str) {
+    for (index, name) in VOICES.into_iter().enumerate() {
+        if let Some(item) = menu.itemWithTag(voice_tag(index)) {
+            item.setState(tick(name == voice));
         }
     }
 }
@@ -361,8 +487,21 @@ fn menu_item(
 #[cfg(test)]
 mod tests {
     use super::{
-        TaskShown, TutorMode, cost_title, task_toggle_title, tutor_mode_for_tag, tutor_tag, update_title,
+        TaskShown, TutorMode, VOICES, cost_title, icon_title, pause_title, task_toggle_title,
+        tutor_mode_for_tag, tutor_tag, update_title, voice_for_tag, voice_tag, voice_title,
     };
+
+    #[test]
+    fn the_pause_line_says_what_it_will_do() {
+        assert_eq!(pause_title(false), "Pause Listening (Esc Esc)");
+        assert_eq!(pause_title(true), "Resume Listening (Esc Esc)");
+    }
+
+    #[test]
+    fn the_icon_shows_a_pause() {
+        assert_eq!(icon_title(false), "◉ OSD");
+        assert_eq!(icon_title(true), "◌ OSD");
+    }
 
     #[test]
     fn each_tutor_mode_has_its_own_tag_and_reads_back() {
@@ -373,7 +512,7 @@ mod tests {
             assert_eq!(TutorMode::from_word(mode.title()), Some(mode));
         }
         // The other lines' tags are never taken for a mode.
-        for tag in [0, 1, 2, 3, 4, 5, 6, 7, 9, 13, -1, -10, 100, isize::MIN, isize::MAX] {
+        for tag in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, -1, -10, 100, isize::MIN, isize::MAX] {
             assert_eq!(tutor_mode_for_tag(tag), None, "{tag}");
         }
     }
@@ -381,6 +520,17 @@ mod tests {
     #[test]
     fn the_cost_line_shows_the_summary_and_when_the_prices_are_from() {
         assert_eq!(cost_title("$0.042"), "Estimated API cost since start: $0.042 (prices of 2026-12)");
+    }
+
+    #[test]
+    fn every_voice_has_its_own_tag_and_a_capitalised_title() {
+        for (index, voice) in VOICES.into_iter().enumerate() {
+            assert_eq!(voice_for_tag(voice_tag(index)), Some(voice));
+        }
+        assert_eq!(voice_for_tag(voice_tag(VOICES.len())), None);
+        assert_eq!(voice_for_tag(1), None);
+        assert_eq!(voice_title("marin"), "Marin");
+        assert_eq!(voice_title(""), "");
     }
 
     #[test]

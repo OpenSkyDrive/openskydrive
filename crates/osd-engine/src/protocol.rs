@@ -12,6 +12,15 @@ use serde_json::{Value, json};
 /// name too, so the two cannot drift apart.
 pub const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
 
+/// The voices of the realtime model, in the order the menu lists them: the two newest first.
+pub const VOICES: [&str; 10] =
+    ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"];
+
+/// True for a voice of the realtime model.
+pub fn is_voice(name: &str) -> bool {
+    VOICES.contains(&name)
+}
+
 /// The tokens one reply used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {

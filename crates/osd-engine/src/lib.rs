@@ -71,6 +71,9 @@ pub enum EngineInput {
     /// Forget microphone audio sent but not yet taken into the conversation, because the
     /// assistant went to sleep in the middle of it.
     ClearAudio,
+    /// End this connection at the next quiet moment, so that the next one starts with
+    /// settings that cannot change during a session, such as the voice.
+    Renew,
 }
 
 /// Something the engine tells the app.
