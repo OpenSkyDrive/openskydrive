@@ -78,9 +78,9 @@ const CHESS_UNCLEAR_STILL: Duration = Duration::from_secs(1);
 /// How long a board that does not show the position is looked at again before the move is
 /// given up: a piece may still be on its way.
 const CHESS_POSITION_WAIT: Duration = Duration::from_millis(1500);
-/// How many moves in a row are refused for the position shown before the reading is no
-/// longer trusted on that board.
-const MAX_POSITION_REFUSALS: u32 = 2;
+/// How long the move must show on the board to count as made: a piece the site refuses can
+/// stand on its new square for a moment before it goes back.
+const CHESS_MADE_STILL: Duration = Duration::from_millis(500);
 /// Said when the move was on the board and then no longer.
 const CHESS_TAKEN_BACK: &str = "Your last move is no longer on the board: it was taken back, or the site refused it. Do not play it again by yourself: look at the picture, read the move list and call again with `moves`. ";
 /// The most squares named when the board does not show the position.
@@ -2157,7 +2157,7 @@ struct Worker {
     chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
     /// The last chess move whose reply was not seen in time, to look for it at the next call.
     chess_watch: std::cell::RefCell<Option<ChessWatch>>,
-    /// The board whose pieces were once read just as the position had them, if any.
+    /// How far the readings of the board last played on are believed.
     readable_board: std::cell::RefCell<Option<ReadableBoard>>,
     /// The teaching board, unless there was no screen or page for it.
     board: Option<osd_board::BoardHandle>,
@@ -2204,22 +2204,21 @@ enum WatchEnd {
 
 /// What came of checking that the board shows the position a move is made in.
 enum PositionCheck {
-    /// It does, or its pieces cannot be read.
+    /// It does.
     Fits,
+    /// Its pieces cannot be read, so the move is made on trust.
+    Unknown,
     /// It shows something else, as said.
     Differs(String),
     /// The check could not be finished, and why.
     Stopped(String),
 }
 
-/// A board whose pieces were read just as the position had them: a reading that differs
-/// then means the position is wrong, not the reading.
+/// How far the readings of one board, where it is on the screen, are believed.
 struct ReadableBoard {
     name: String,
     place: osd_chess::board_finder::BoardBox,
-    /// Moves refused in a row since: at [`MAX_POSITION_REFUSALS`] the pieces must look
-    /// different now, as with another piece set.
-    refusals: u32,
+    trust: osd_chess::board_reader::Trust,
 }
 
 /// A chess move played whose reply is still to be seen: the board before it, and where.
@@ -2882,6 +2881,7 @@ impl Worker {
             };
             let picture = picture_of(&pixels);
             let mut found_note = None;
+            let mut unchecked_note = "";
             let stored = self.grids.borrow().get(&play.board).copied();
             let is_board_in_place = stored.is_some_and(|grid| {
                 grid.is_flipped == play.is_flipped
@@ -2919,6 +2919,10 @@ impl Worker {
             if let (Some(board), Some(view)) = (board, before.as_mut()) {
                 match self.check_position(&play, &board, view, turn, capturer) {
                     PositionCheck::Fits => {}
+                    PositionCheck::Unknown => {
+                        session_log::record("chess", "the pieces cannot be read: position not checked");
+                        unchecked_note = "The pieces on this board could not be read, so the position was not checked against it: look at the picture. ";
+                    }
                     // The game stays as it is: nothing says it is wrong.
                     PositionCheck::Stopped(reason) => {
                         self.shared.end_chess_game();
@@ -2985,10 +2989,16 @@ impl Worker {
                         // A drag can slip: it is made once more. A promotion is not, since its
                         // picker would have to be answered again.
                         if watch_end == WatchEnd::NotMade && play.own.promotion.is_none() {
+                            // Known not to be on the board: it is only played once seen there.
+                            is_played = false;
                             self.run_line(&drag, turn, &mut log, capturer);
                             if !log.has_failed() {
                                 watch_end =
                                     self.watch_for_reply(&play, &board, before, turn, &mut log, capturer);
+                                is_played = matches!(
+                                    watch_end,
+                                    WatchEnd::Seen(_) | WatchEnd::Unclear | WatchEnd::NoneInTime
+                                );
                             }
                         }
                         if matches!(watch_end, WatchEnd::NotMade | WatchEnd::TakenBack) {
@@ -3035,6 +3045,8 @@ impl Worker {
             if let Some(note) = found_note {
                 outcome = format!("{note} {outcome}");
             }
+            outcome.push(' ');
+            outcome.push_str(unchecked_note);
             // Waiting for a reply is not quiet; once the game is over, or a move failed, it is.
             let is_game_going_on = is_played
                 && play.is_reply_expected
@@ -3105,28 +3117,39 @@ impl Worker {
         turn: u64,
         capturer: &mut Option<ScreenCapturer>,
     ) -> PositionCheck {
+        use osd_chess::board_reader::Verdict;
+        let mut readable_board = self.readable_board.borrow_mut();
+        // What was learned of another board, or of this one elsewhere, says nothing here.
+        if readable_board
+            .as_ref()
+            .is_some_and(|readable| readable.name != play.board || readable.place != *board)
+        {
+            *readable_board = None;
+        }
+        let trust = &mut readable_board
+            .get_or_insert_with(|| ReadableBoard {
+                name: play.board.clone(),
+                place: *board,
+                trust: osd_chess::board_reader::Trust::default(),
+            })
+            .trust;
         let started = Instant::now();
         loop {
-            if view.reading.shows(&play.before) {
-                *self.readable_board.borrow_mut() =
-                    Some(ReadableBoard { name: play.board.clone(), place: *board, refusals: 0 });
-                return PositionCheck::Fits;
-            }
-            let squares = view.reading.contradictions(&play.before, play.own);
-            let is_readable = self.readable_board.borrow().as_ref().is_some_and(|readable| {
-                readable.name == play.board
-                    && readable.place == *board
-                    && readable.refusals < MAX_POSITION_REFUSALS
-            });
-            if !is_readable || squares.is_empty() {
-                return PositionCheck::Fits;
-            }
-            if started.elapsed() >= CHESS_POSITION_WAIT {
-                if let Some(readable) = self.readable_board.borrow_mut().as_mut() {
-                    readable.refusals += 1;
+            let is_time_up = started.elapsed() >= CHESS_POSITION_WAIT;
+            match trust.judge(&view.reading, &play.before, play.own) {
+                Verdict::Shown => {
+                    if view.reading.shows(&play.before) {
+                        trust.confirm();
+                    }
+                    return PositionCheck::Fits;
                 }
-                let named = &squares[..squares.len().min(MAX_NAMED_SQUARES)];
-                return PositionCheck::Differs(view.reading.describe(named));
+                Verdict::Unreadable => return PositionCheck::Unknown,
+                Verdict::Differs(squares) if is_time_up => {
+                    trust.refuse(&squares);
+                    let named = &squares[..squares.len().min(MAX_NAMED_SQUARES)];
+                    return PositionCheck::Differs(view.reading.describe(named));
+                }
+                Verdict::Differs(_) => {}
             }
             std::thread::sleep(CHESS_REPLY_POLL);
             // `cancel` is not looked at: until the drag it may still be the last batch's.
@@ -3267,7 +3290,6 @@ impl Worker {
             {
                 let first = first_look.get_or_insert_with(|| view.clone());
                 let reply = reply_shown(&play.before, play.own, before, first, &view, &play.marked);
-                was_made |= reply == Reply::NotYet;
                 // A reading counts once the board has stopped moving: a piece on its way looks
                 // like no legal move, or like the wrong one. One no move explains must stay a
                 // while, since a menu or an animation can pass.
@@ -3279,6 +3301,8 @@ impl Worker {
                     }
                     _ => None,
                 };
+                was_made |=
+                    reply == Reply::NotYet && since.is_some_and(|since| since.elapsed() >= CHESS_MADE_STILL);
                 // Nor is a move given up on before the site had the time to show it.
                 let needed = if matches!(reply, Reply::Unclear | Reply::NotMade) {
                     CHESS_UNCLEAR_STILL

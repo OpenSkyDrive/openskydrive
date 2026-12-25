@@ -164,11 +164,32 @@ pub fn reply_shown(
         let odd = before.reading.differences(before_own);
         return match now.reading.after_move(before_own, own, &odd) {
             MoveReading::NotMade => Reply::NotMade,
+            // A square left out may be where the reply comes from: how it looks tells then.
+            MoveReading::Made if !odd.is_empty() => {
+                match reply_by_changes(before_own, own, before, first, now, marked) {
+                    Reply::Seen(reply) if odd.contains(&reply.from) || odd.contains(&reply.to) => {
+                        Reply::Seen(reply)
+                    }
+                    _ => Reply::NotYet,
+                }
+            }
             MoveReading::Made => Reply::NotYet,
             MoveReading::Replied(reply) => Reply::Seen(reply),
             MoveReading::Unclear => Reply::Unclear,
         };
     }
+    reply_by_changes(before_own, own, before, first, now, marked)
+}
+
+/// What the board shows, told from the squares that look different alone.
+fn reply_by_changes(
+    before_own: &Board,
+    own: Move,
+    before: &BoardView,
+    first: &BoardView,
+    now: &BoardView,
+    marked: &[Square],
+) -> Reply {
     let since_move = changed_squares(before, now);
     let since_first_look = changed_squares(first, now);
     let changes = Changes { since_move: &since_move, since_first_look: &since_first_look };

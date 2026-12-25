@@ -125,6 +125,63 @@ fn difference(first: [u8; 3], second: [u8; 3]) -> u32 {
     first.iter().zip(second).map(|(a, b)| u32::from(a.abs_diff(b))).sum()
 }
 
+/// Whether a board shows the position a move is about to be made in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// It does, but for at most one square away from the move.
+    Shown,
+    /// It does not: these squares show something else.
+    Differs(Vec<Square>),
+    /// The pieces there cannot be read well enough to tell.
+    Unreadable,
+}
+
+/// How far the readings of one board are believed over the position given.
+#[derive(Debug, Clone, Default)]
+pub struct Trust {
+    /// The board was once read just as the position had it.
+    is_known: bool,
+    /// The squares that differed when a move was last refused, and how many times in a row
+    /// it was those.
+    refused: Option<(Vec<Square>, u32)>,
+}
+
+/// How many times in a row a move is refused for the same squares. A wrong move list, read
+/// again, comes out different; a piece set that is misread differs in the same way each time.
+const MAX_SAME_REFUSALS: u32 = 2;
+
+impl Trust {
+    /// Judges `reading` against `board`, the position `own` is about to be played in.
+    pub fn judge(&self, reading: &Reading, board: &Board, own: Move) -> Verdict {
+        let squares = reading.contradictions(board, own);
+        if squares.is_empty() {
+            return Verdict::Shown;
+        }
+        let is_refused_enough = self
+            .refused
+            .as_ref()
+            .is_some_and(|(refused, times)| *refused == squares && *times >= MAX_SAME_REFUSALS);
+        if is_refused_enough || !(self.is_known || reading.mostly_shows(board)) {
+            return Verdict::Unreadable;
+        }
+        Verdict::Differs(squares)
+    }
+
+    /// Notes that the board was read just as the position had it.
+    pub fn confirm(&mut self) {
+        *self = Self { is_known: true, refused: None };
+    }
+
+    /// Notes that a move was refused because `squares` differed.
+    pub fn refuse(&mut self, squares: &[Square]) {
+        let times = match &self.refused {
+            Some((refused, times)) if refused == squares => times + 1,
+            _ => 1,
+        };
+        self.refused = Some((squares.to_vec(), times));
+    }
+}
+
 impl Reading {
     /// What stands on `square`.
     pub fn on(&self, square: Square) -> Option<Color> {
@@ -139,6 +196,13 @@ impl Reading {
     /// True when every square shows what `board` has on it.
     pub fn shows(&self, board: &Board) -> bool {
         Square::ALL.into_iter().all(|square| self.on(square) == board.color_on(square))
+    }
+
+    /// True when the reading is close enough to `board` that the pieces can clearly be read:
+    /// a position a few moves off differs in a few squares, a piece set that cannot be read
+    /// in most.
+    fn mostly_shows(&self, board: &Board) -> bool {
+        self.differences(board).len() * 4 <= board.occupied().len() as usize
     }
 
     /// The squares that show `own` is about to be played in the wrong position: those that
@@ -597,5 +661,72 @@ mod tests {
         assert_eq!(seen(&after(&made, "e5"), Square::B8), MoveReading::Replied(mv(&made, "e5")));
         // The hidden piece itself moves: only the knight on b8 reaches c6.
         assert_eq!(seen(&after(&made, "Nc6"), Square::B8), MoveReading::Replied(mv(&made, "Nc6")));
+    }
+
+    #[test]
+    fn a_wrong_position_is_refused_from_the_first_move_on() {
+        let given = after(&Board::default(), "e4 e5");
+        let own = mv(&given, "Nf3");
+        // Two moves are missing from the list given.
+        let shown = reading(&after(&given, "Nc3 Nc6"), "");
+        let mut trust = Trust::default();
+        let Verdict::Differs(squares) = trust.judge(&shown, &given, own) else {
+            panic!("a board never read before is refused too");
+        };
+        assert_eq!(squares.len(), 4);
+        assert_eq!(trust.judge(&reading(&given, ""), &given, own), Verdict::Shown);
+        // Lists that are wrong in different ways are refused each time.
+        let other = after(&Board::default(), "d4 e5");
+        let other_own = mv(&other, "Nf3");
+        for _ in 0..3 {
+            trust.refuse(&squares);
+            let Verdict::Differs(others) = trust.judge(&shown, &other, other_own) else {
+                panic!("a new wrong list is refused");
+            };
+            trust.refuse(&others);
+            assert!(matches!(trust.judge(&shown, &given, own), Verdict::Differs(_)));
+        }
+    }
+
+    #[test]
+    fn a_piece_set_that_cannot_be_read_does_not_block_the_game() {
+        let board = Board::default();
+        let own = mv(&board, "e4");
+        let blank = Reading { squares: vec![None; 64] };
+        let mut trust = Trust::default();
+        assert_eq!(trust.judge(&blank, &board, own), Verdict::Unreadable);
+        // Read well once, then the piece set was changed: refused twice, then let through.
+        trust.confirm();
+        for _ in 0..2 {
+            let Verdict::Differs(squares) = trust.judge(&blank, &board, own) else {
+                panic!("a board read before is believed");
+            };
+            trust.refuse(&squares);
+        }
+        assert_eq!(trust.judge(&blank, &board, own), Verdict::Unreadable);
+        trust.confirm();
+        assert!(matches!(trust.judge(&blank, &board, own), Verdict::Differs(_)));
+    }
+
+    #[test]
+    fn a_reply_by_the_one_piece_that_reads_wrong_is_seen() {
+        let board = after(&Board::default(), "e4 d6");
+        let own = mv(&board, "d4");
+        let made = after(&board, "d4");
+        let shot = |position: &Board, king: Square, shown: Option<Color>| {
+            let data = paint(position, "", &BROWN, false);
+            let mut view = view(&picture(&data), &BOARD, false).expect("a view");
+            view.reading.squares[king as usize] = shown;
+            view
+        };
+        // The black king reads as a white piece, or as nothing at all.
+        for shown in [Some(Color::White), None] {
+            let before = shot(&board, Square::E8, shown);
+            let first = shot(&made, Square::E8, shown);
+            let now = shot(&after(&made, "Kd7"), Square::D7, shown);
+            let seen = |now| board_watch::reply_shown(&board, own, &before, &first, now, &[]);
+            assert_eq!(seen(&first), Reply::NotYet);
+            assert_eq!(seen(&now), Reply::Seen(mv(&made, "Kd7")), "{shown:?}");
+        }
     }
 }
