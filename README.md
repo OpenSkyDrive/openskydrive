@@ -128,15 +128,15 @@ until pressed again.
 ### Linux (Fedora 45 KDE Wayland)
 
 You need Fedora 45 (or another recent distribution), [Rust](https://rustup.rs), and the
-GTK4/libxkbcommon/ALSA development packages (`scripts/linux-deps.sh` prints the exact
-`dnf` or `apt-get` command). An OpenAI API key with access to the Realtime API is needed
+GTK4/libxkbcommon/ALSA development packages (`scripts/linux-deps.sh` prints the install
+command for `dnf` or `apt-get`). An OpenAI API key with access to the Realtime API is needed
 for voice sessions; sessions are billed to that key.
 
 ```bash
 git clone https://github.com/OpenSkyDrive/openskydrive.git
 cd openskydrive
 
-# 1. Install system packages.
+# 1. Install system packages (prints and runs the distro-specific command).
 bash -c "$(scripts/linux-deps.sh)"
 
 # 2. Build the app.
@@ -147,23 +147,20 @@ cargo build -p openskydrive
 
 # 4. Store your OpenAI API key.
 #    The key goes into the Secret Service (org.freedesktop.secrets) if it is running,
-#    otherwise into a mode-0600 file under
-#    $XDG_CONFIG_HOME/openskydrive/openai-api-key (or
-#    ~/.config/openskydrive/openai-api-key). You are asked to type it; it is not shown.
-./scripts/osd setup   # not yet available on Linux; paste the key into the file directly,
-                      # or set OPENAI_API_KEY and run the binary directly.
+#    otherwise into a mode-0600 file under $XDG_CONFIG_HOME/openskydrive/openai-api-key
+#    (or ~/.config/openskydrive/openai-api-key). `setup` is not available on Linux yet;
+#    set OPENAI_API_KEY for the session or write the key file directly.
 
-# 5. Talk to it (capture, input overlay, key store, session log, and the voice loop).
+# 5. Start a session (capture, input, overlay, session log, voice loop).
 #    App opening (`open`/`window`) is not available on Linux yet.
-./scripts/osd doctor
-# `logs` is not available on Linux yet; the session log is written under
-# $XDG_STATE_HOME/openskydrive (or ~/.local/state/openskydrive).
+export OPENAI_API_KEY=...
+./scripts/osd start
 ```
 
-> The Linux port is a work in progress: the core loop (capture, input, key store, session
-> log, doctor), the voice loop and the overlay work; app opening, wake word, `setup`,
-> `logs`, `audio-check` and `cursor-demo` are not yet available. See the [roadmap](#roadmap)
-> for what is left before Linux is feature-complete.
+> The Linux port is a work in progress. Available now: capture, input, overlay, key store,
+> session log, doctor, and the voice loop. Not yet available: app opening (`open`/`window`),
+> wake word, `setup`, `logs`, `audio-check`, and `cursor-demo`. Session logs are written
+> under `$XDG_STATE_HOME/openskydrive` (or `~/.local/state/openskydrive`).
 
 ## Build from source
 

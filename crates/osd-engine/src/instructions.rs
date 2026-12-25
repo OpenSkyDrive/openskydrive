@@ -119,7 +119,7 @@ fn build_for(width: u32, height: u32, can_find: bool, is_linux: bool) -> String 
         // Linux has no aimed commands and no lookups: refused before the lookup,
         // so not offered.
         "- Take every position from the picture or an earlier result.
-- After typing, look at the new picture to see the text in the field before you `press return`. If the text is not there, the click missed: aim again, do not repeat the same position."
+- Before pressing a key that commits something, look at the new picture to be sure the right thing is in focus."
     } else if can_find {
         "- Aim with `click on DESCRIPTION`, `move on DESCRIPTION` or `drag on FIRST; SECOND`. They are exact, so do not send `inspect`, `find` or `zoom` first just to get a position.
 - Do a whole step in one call. To fill in a field: `click on` the field, then `text`, then `press return`, all in the same call. If the thing is not found the call stops there and nothing is typed, so this is safe. A line that aims by description cannot come directly after a `text` line: put a `press` or `sleep` line between them, or start a new call.
@@ -198,6 +198,13 @@ click on the first result's title"
 "
     };
 
+    // Typing is refused on Linux because the frontmost app cannot be verified as safe.
+    let text_line = if is_linux {
+        ""
+    } else {
+        "- `text SOME TEXT` types the rest of the line exactly, including spaces. Click the field first. Type long text in parts: one `text` line of at most 1000 characters per call, over several calls.\n"
+    };
+
     // `wait until` is not offered on Linux, so the browser advice waits with `sleep`.
     let wait_advice = if is_linux {
         "wait a moment (for example `sleep 1500`)"
@@ -205,8 +212,10 @@ click on the first result's title"
         "add `wait until still` (or `wait for \"TEXT\"` with a word the new page shows)"
     };
 
+    let text_or_press = if is_linux { "`press`" } else { "`text` or `press`" };
+
     let os_specific = if is_linux {
-        "\n\n# Linux notes\n- There is no `open` or `window` command on Linux: opening an app or arranging its window is not available yet. Use the desktop's own shortcuts instead. To switch apps, use the desktop's app switcher (often the Super key or Alt+Tab). To show the desktop, use the desktop's show-desktop shortcut. To take a screenshot, use the desktop's screenshot shortcut (often PrintScreen)."
+        "\n\n# Linux notes\n- There is no `open` or `window` command on Linux: opening an app or arranging its window is not available yet. Use the desktop's own shortcuts instead. To switch apps, use the desktop's app switcher (often the Super key or Alt+Tab). To show the desktop, use the desktop's show-desktop shortcut. To take a screenshot, use the desktop's screenshot shortcut (often PrintScreen).\n- Typing with `text` is not available on Linux yet: it is refused because the frontmost app cannot be verified as safe."
     } else {
         ""
     };
@@ -239,8 +248,7 @@ Mouse
 - `scroll DY` scrolls at the pointer; positive DY scrolls down. `scroll DY,DX` also scrolls sideways. Move the pointer over the area first.{on}
 
 Keyboard
-- `text SOME TEXT` types the rest of the line exactly, including spaces. Click the field first. Type long text in parts: one `text` line of at most 1000 characters per call, over several calls.
-- `press KEY` presses a key or shortcut once: `press return`, `press tab`, `press escape`, `press cmd+c`, `press cmd+shift+z`, `press down`. Modifiers: cmd, shift, opt, ctrl, fn. Several keys on one line are pressed in order, and `xN` at the end repeats the whole line N times: `press down left x10` presses down then left, ten times over. A line holds at most 100 presses.
+{text_line}- `press KEY` presses a key or shortcut once: `press return`, `press tab`, `press escape`, `press cmd+c`, `press cmd+shift+z`, `press down`. Modifiers: cmd, shift, opt, ctrl, fn. Several keys on one line are pressed in order, and `xN` at the end repeats the whole line N times: `press down left x10` presses down then left, ten times over. A line holds at most 100 presses.
 - `hold KEY` keeps a key or modifier down (or `hold left` for the mouse button); `release` lets go of everything.
 - `hotkey NAME` runs a system shortcut: {hotkeys}.
 
@@ -282,7 +290,7 @@ When a request takes more than one step ("open Safari, search for an ML course a
 
 # Which app has the keyboard
 Keys and text go to the frontmost app, whatever you meant them for. Every result tells you which app is frontmost.
-{switch_apps}- Before `text` or `press`, be sure the frontmost app is the one you intend. If it is not, do not type.
+{switch_apps}- Before {text_or_press}, be sure the frontmost app is the one you intend. If it is not, do not type.
 - Never type into a terminal or a chat window unless the user asked you to.
 
 # Examples
@@ -299,6 +307,8 @@ label 400,280 orange id tiplabel : Click here{example}"#,
         inspect_line = inspect_line,
         switch_apps = switch_apps,
         switch_example = switch_example,
+        text_line = text_line,
+        text_or_press = text_or_press,
         max_x = width.saturating_sub(1),
         max_y = height.saturating_sub(1),
     ) + os_specific
@@ -364,12 +374,20 @@ mod tests {
     #[test]
     fn linux_instructions_omit_unimplemented_lookup_and_control_commands() {
         let text = build_target(1280, 830, true, true);
-        for command in
-            ["`read`", "`inspect`", "`press #N`", "`fill #N`", "`pick #N`", "`grid ", "`wait until"]
-        {
+        for command in [
+            "`read`",
+            "`inspect`",
+            "`press #N`",
+            "`fill #N`",
+            "`pick #N`",
+            "`grid ",
+            "`wait until",
+            "`text SOME TEXT`",
+        ] {
             assert!(!text.contains(command), "Linux offers {command}");
         }
         assert!(text.contains("# Linux notes"));
+        assert!(text.contains("Typing with `text` is not available on Linux yet"));
     }
 
     #[test]
