@@ -255,9 +255,9 @@ async fn play_game(
     let mut settings_instructions = instructions::build(1280, 828, false);
     let mut tools = Vec::new();
     if with_tool {
-        let (description, parameters) = osd_chess::spec(osd_chess::Opponents::ComputersOnly);
+        let (description, parameters) = osd_chess::spec();
         tools.push(ToolSpec { name: osd_chess::TOOL_NAME.to_owned(), description, parameters });
-        settings_instructions.push_str(&osd_chess::instructions_note(osd_chess::Opponents::ComputersOnly));
+        settings_instructions.push_str(&osd_chess::instructions_note());
     }
     let config = RealtimeConfig {
         api_key: ApiKey::new(api_key),

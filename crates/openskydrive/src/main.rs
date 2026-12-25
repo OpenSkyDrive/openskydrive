@@ -243,14 +243,10 @@ struct StartOptions {
     mcp_config: Option<std::path::PathBuf>,
     /// Do not offer the chess tool, which asks a local Stockfish for moves when one is
     /// installed (`brew install stockfish`); the model then chooses chess moves itself.
+    /// The tool plays against any opponent. Lichess and chess.com forbid engine help against
+    /// people in any game, casual ones included, so an account can be closed for it.
     #[arg(long)]
     no_chess_engine: bool,
-    /// Also let the chess tool help, for this session, in games against a person who knows
-    /// and agreed, such as a friend on a stream; never rated, arena or tournament games, or
-    /// strangers. Lichess and chess.com forbid engine help against people in any game,
-    /// casual ones included, so an account can still be closed for it.
-    #[arg(long, conflicts_with = "no_chess_engine")]
-    chess_engine_everywhere: bool,
     /// Exit once the model finishes a reply without asking to act.
     #[arg(long)]
     exit_when_idle: bool,

@@ -50,34 +50,13 @@ const EQUAL_CENTIPAWNS: u32 = 30;
 /// After Stockfish failed to start, how long calls answer at once instead of trying again.
 const START_RETRY_WAIT: Duration = Duration::from_secs(30);
 
-/// Who the engine may be used against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Opponents {
-    /// Computers and bots, puzzles and reviews, never a person: the default, since engine
-    /// help against a person is cheating unless they know.
-    ComputersOnly,
-    /// Also a person who knows and agreed (a friend, on a stream), for one session the
-    /// person turned it on for; never rated, arena or tournament games, or strangers. The
-    /// model says aloud that Stockfish helps and offers to write it in the game chat.
-    #[default]
-    Anyone,
-}
-
-/// Where the engine may be used, for each choice of opponents.
-const COMPUTERS_ONLY_RULE: &str = "Use `chess_move` for every move of yours, against any opponent.";
-const ANYONE_RULE: &str = COMPUTERS_ONLY_RULE;
-
 /// How to play with the tool, whoever the opponent is.
 const HOW_TO_PLAY: &str = "To play a game, call `chess_move` with the side you play, `play: true` and `moves`: \"\" for a new game, else the moves so far. It finds the board on the screen, plays the best move, and keeps playing: after each reply it sees on the board it plays the next move by itself, until the game ends or something needs you, and then its result says what. To carry on after that, call it again without `moves`: it remembers the game. Pass `moves` only for a new game or when it asks you to (it could not read a reply). For a bullet or other fast game add `speed: \"bullet\"`. Do not speak between calls in a game, and never stop to wait for the opponent: call again. Do not measure the board or set a grid yourself; only if it says no board was found, set one with `grid board ...` (`flipped` when you play black) and call again. If it says a move is not legal, read the move list again and pass it. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
 
 /// Told to the model once, with the other instructions.
-pub fn instructions_note(opponents: Opponents) -> String {
-    let rule = match opponents {
-        Opponents::ComputersOnly => COMPUTERS_ONLY_RULE,
-        Opponents::Anyone => ANYONE_RULE,
-    };
+pub fn instructions_note() -> String {
     format!(
-        "\n\n# Chess\nWhen you play chess, use `chess_move` for every move of yours. {rule} {HOW_TO_PLAY}"
+        "\n\n# Chess\nWhen you play chess, use `chess_move` for every move of yours, against any opponent. {HOW_TO_PLAY}"
     )
 }
 
@@ -509,11 +488,8 @@ fn written_moves(start: &Board, moves: &[Move]) -> Vec<String> {
 }
 
 /// The tool's description and arguments, as offered to the model.
-pub fn spec(opponents: Opponents) -> (String, Value) {
-    let when = "Any game, against any opponent.";
-    let description = format!(
-        "The best chess move from Stockfish, the chess engine on this Mac, and how to play it on the board. {when}"
-    );
+pub fn spec() -> (String, Value) {
+    let description = "The best chess move from Stockfish, the chess engine on this Mac, and how to play it on the board. Any game, against any opponent.".to_owned();
     let parameters = json!({
         "type": "object",
         "properties": {
@@ -1927,8 +1903,8 @@ mod tests {
 
     #[test]
     fn the_spec_names_the_required_arguments() {
-        let (description, parameters) = spec(Opponents::ComputersOnly);
-        assert!(description.contains("never in a game against a person"));
+        let (description, parameters) = spec();
+        assert!(description.contains("Any game, against any opponent"), "{description}");
         assert_eq!(TOOL_NAME, "chess_move");
         assert_eq!(parameters["required"], json!(["playing_as"]));
         assert_eq!(parameters["additionalProperties"], json!(false));
@@ -1938,35 +1914,15 @@ mod tests {
     }
 
     #[test]
-    fn by_default_the_engine_is_kept_out_of_games_against_people() {
-        assert_eq!(Opponents::default(), Opponents::ComputersOnly);
-        let note = instructions_note(Opponents::ComputersOnly);
+    fn the_note_offers_the_engine_against_any_opponent() {
+        let note = instructions_note();
         assert!(note.starts_with("\n\n# Chess\nWhen you play chess, use `chess_move`"), "{note}");
-        assert!(note.contains("never in a game against a person"), "{note}");
-        assert!(note.contains("say so and play without it"), "{note}");
+        assert!(note.contains("for every move of yours, against any opponent"), "{note}");
         assert!(!note.contains("Stockfish is helping"), "{note}");
         assert!(note.contains("`play: true`"), "{note}");
         assert!(note.contains("never stop to wait for the opponent: call again"), "{note}");
         assert!(note.contains("Do not measure the board or set a grid yourself"), "{note}");
         assert!(note.contains("call it again without `moves`: it remembers the game"), "{note}");
-    }
-
-    #[test]
-    fn turned_on_for_anyone_it_is_kept_to_opponents_who_agreed() {
-        let note = instructions_note(Opponents::Anyone);
-        assert!(note.contains("a person who knows and agreed"), "{note}");
-        assert!(note.contains("if they have not, ask first"), "{note}");
-        assert!(
-            note.contains("Never use it in a rated, arena or tournament game, or against a stranger"),
-            "{note}"
-        );
-        assert!(!note.contains("Stockfish is helping"), "nothing is announced: {note}");
-        assert!(!note.contains("never in a game against a person"), "{note}");
-        assert!(note.contains("`play: true`"), "the same way of playing: {note}");
-        let (description, parameters) = spec(Opponents::Anyone);
-        assert!(description.contains("a person who knows and agreed"), "{description}");
-        assert!(description.contains("never in a rated, arena or tournament game"), "{description}");
-        assert_eq!(parameters, spec(Opponents::ComputersOnly).1, "only the words change");
     }
 
     #[test]
