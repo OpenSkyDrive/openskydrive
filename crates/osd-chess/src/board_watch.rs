@@ -7,16 +7,20 @@
 //! the reply is the one legal move that explains the other changed squares.
 
 use crate::board_finder::{BoardBox, Picture};
+use crate::board_reader::{self, MoveReading, Reading};
 use crate::notation;
 #[cfg(test)]
 use cozy_chess::Color;
 use cozy_chess::{Board, File, Move, Piece, Square};
 
-/// How each square looks: its average colour, over the part where a piece stands.
+/// How each square looks: its average colour, over the part where a piece stands, and what
+/// stands on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardView {
     /// By square index, a1 first, h8 last.
     squares: Vec<[u8; 3]>,
+    /// What stands on each square.
+    pub reading: Reading,
 }
 
 /// How much a square's average colour must move, summed over channels, to count as
@@ -28,6 +32,8 @@ const SAMPLES: usize = 6;
 /// What the board shows after the move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
+    /// The board is as before the move: the site did not take it.
+    NotMade,
     /// Nothing but the move itself has changed: no reply yet.
     NotYet,
     /// The opponent played this move.
@@ -66,7 +72,7 @@ pub fn view(picture: &Picture<'_>, board: &BoardBox, is_flipped: bool) -> Option
         let count = (SAMPLES * SAMPLES) as u32;
         squares.push(sum.map(|total| u8::try_from(total / count).unwrap_or(u8::MAX)));
     }
-    Some(BoardView { squares })
+    Some(BoardView { squares, reading: board_reader::read(picture, board, is_flipped)? })
 }
 
 /// The squares that look different in `after` than in `before`.
@@ -137,6 +143,34 @@ pub struct Changes<'a> {
     /// Squares that differ from the first look after the move: only the reply changes
     /// those, so a reply onto squares the move cleared of marks still shows.
     pub since_first_look: &'a [Square],
+}
+
+/// What the board shows `now` after `own`, played in `before_own`, given how it looked
+/// `before` the move and at the `first` look after it.
+///
+/// Where the pieces can be read, which the picture from before the move tells since the
+/// position is known, what stands on the squares decides. Where they cannot (an unusual
+/// piece set), the squares that changed do.
+pub fn reply_shown(
+    before_own: &Board,
+    own: Move,
+    before: &BoardView,
+    first: &BoardView,
+    now: &BoardView,
+    marked: &[Square],
+) -> Reply {
+    if before.reading.shows(before_own) {
+        return match now.reading.after_move(before_own, own) {
+            MoveReading::NotMade => Reply::NotMade,
+            MoveReading::Made => Reply::NotYet,
+            MoveReading::Replied(reply) => Reply::Seen(reply),
+            MoveReading::Unclear => Reply::Unclear,
+        };
+    }
+    let since_move = changed_squares(before, now);
+    let since_first_look = changed_squares(first, now);
+    let changes = Changes { since_move: &since_move, since_first_look: &since_first_look };
+    find_reply(before_own, own, changes, marked)
 }
 
 /// What the board shows after `own`, played in `before_own`: no reply yet, the reply, or a

@@ -75,6 +75,13 @@ const CHESS_CALL_LIMIT: Duration = Duration::from_secs(120);
 const CHESS_REPLY_POLL: Duration = Duration::from_millis(120);
 /// How long a change no legal reply explains must stay before it is reported.
 const CHESS_UNCLEAR_STILL: Duration = Duration::from_secs(1);
+/// How long a board that does not show the position is looked at again before the move is
+/// given up: a piece may still be on its way.
+const CHESS_POSITION_WAIT: Duration = Duration::from_millis(1500);
+/// The most squares named when the board does not show the position.
+const MAX_NAMED_SQUARES: usize = 8;
+/// Said when the site did not take the move, twice.
+const CHESS_NOT_TAKEN: &str = "The piece went back both times: the site did not take the move, so the game is not where the moves say, it is not your turn, or the game is over. Look at the picture and read the move list, then call again with `moves`. ";
 /// How long the site takes to show its promotion picker after the pawn is dropped.
 const CHESS_PICKER_WAIT: Duration = Duration::from_millis(300);
 /// Squares beyond the move that change when a promotion picker opens: it shows four pieces
@@ -616,6 +623,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         toolbox: toolbox.map(std::cell::RefCell::new),
         chess,
         chess_watch: std::cell::RefCell::default(),
+        can_read_pieces: std::cell::Cell::new(false),
         board,
         planner,
         lesson: std::cell::RefCell::default(),
@@ -2144,6 +2152,9 @@ struct Worker {
     chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
     /// The last chess move whose reply was not seen in time, to look for it at the next call.
     chess_watch: std::cell::RefCell<Option<ChessWatch>>,
+    /// The pieces on the board where it is now were once read just as the position had them:
+    /// a reading that differs then means the position is wrong, not the reading.
+    can_read_pieces: std::cell::Cell<bool>,
     /// The teaching board, unless there was no screen or page for it.
     board: Option<osd_board::BoardHandle>,
     /// The lesson planner behind `explain`, unless lessons are off.
@@ -2177,6 +2188,8 @@ enum WatchEnd {
     Seen(osd_chess::Move),
     /// The board changed in a way no legal reply explains.
     Unclear,
+    /// The board stayed as before the move: the site did not take it.
+    NotMade,
     /// No reply came in time.
     NoneInTime,
     /// A stop, sleep or the person ended the watch.
@@ -2781,6 +2794,11 @@ impl Worker {
                         *self.chess_watch.borrow_mut() = Some(watch);
                     } else if log.has_failed() {
                         self.shared.end_chess_game();
+                    } else if end == WatchEnd::NotMade {
+                        // The move was taken back since: the game is not the one recorded.
+                        chess.borrow_mut().forget_game();
+                        self.shared.end_chess_game();
+                        log.add_note("Your last move is no longer on the board: read the move list and call again with `moves`. ");
                     }
                     return self.finish(call_id, turn, log, capturer, detector, None);
                 }
@@ -2839,6 +2857,7 @@ impl Worker {
                     && osd_chess::board_finder::is_board_at(&picture, &board_box_of(&grid))
             });
             if !is_board_in_place {
+                self.can_read_pieces.set(false);
                 match self.set_board_from(&picture, &play) {
                     Ok(note) => found_note = Some(note),
                     // A grid the model set may fit a board the finder cannot see (a low-contrast
@@ -2865,8 +2884,18 @@ impl Worker {
                 }
             }
             let board = self.grids.borrow().get(&play.board).map(board_box_of);
-            let before =
+            let mut before =
                 board.and_then(|board| osd_chess::board_watch::view(&picture, &board, play.is_flipped));
+            if let (Some(board), Some(view)) = (board, before.as_mut())
+                && let Some(shown) = self.position_not_shown(&play, &board, view, turn, capturer)
+            {
+                chess.borrow_mut().forget_game();
+                self.shared.end_chess_game();
+                session_log::record("chess", &format!("not played, another position is shown: {shown}"));
+                return send_report(format!(
+                    "{head}\n\nNot played: the board shows another position than these moves give ({shown}). Read the move list on the screen and call again with all its `moves`; if something covers the board, clear it first."
+                ));
+            }
             // Keys pressed before the call say nothing about it, as for a new batch; one
             // pressed while the call plays on is the person taking over, and ends it.
             if played.is_empty() {
@@ -2916,6 +2945,22 @@ impl Worker {
                     (false, _, _) => {}
                     (true, Some(board), Some(before)) => {
                         watch_end = self.watch_for_reply(&play, &board, before, turn, &mut log, capturer);
+                        // A drag can slip: it is made once more. A promotion is not, since its
+                        // picker would have to be answered again.
+                        if watch_end == WatchEnd::NotMade && play.own.promotion.is_none() {
+                            self.run_line(&drag, turn, &mut log, capturer);
+                            if !log.has_failed() {
+                                watch_end =
+                                    self.watch_for_reply(&play, &board, before, turn, &mut log, capturer);
+                            }
+                        }
+                        if watch_end == WatchEnd::NotMade {
+                            is_played = false;
+                            chess.borrow_mut().forget_game();
+                            if !log.has_failed() {
+                                log.add_note(CHESS_NOT_TAKEN);
+                            }
+                        }
                         if let WatchEnd::Seen(reply) = watch_end {
                             seen_reply = Some(reply);
                         }
@@ -3009,6 +3054,38 @@ impl Worker {
         }
     }
 
+    /// Checks that the board shows the position `play` is made in, looking again for a while
+    /// since a piece may still be moving; `view` becomes the last look. Returns what the
+    /// board shows instead, or `None` when it fits or the pieces cannot be read there.
+    fn position_not_shown(
+        &self,
+        play: &osd_chess::Play,
+        board: &osd_chess::board_finder::BoardBox,
+        view: &mut osd_chess::board_watch::BoardView,
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Option<String> {
+        let started = Instant::now();
+        loop {
+            if view.reading.shows(&play.before) {
+                self.can_read_pieces.set(true);
+                return None;
+            }
+            let squares = view.reading.contradictions(&play.before, play.own);
+            // A stop or the person speaking is seen to by the caller, before the drag.
+            if !self.can_read_pieces.get() || squares.is_empty() || self.is_stale(turn) {
+                return None;
+            }
+            if started.elapsed() >= CHESS_POSITION_WAIT {
+                return Some(view.reading.describe(&squares[..squares.len().min(MAX_NAMED_SQUARES)]));
+            }
+            std::thread::sleep(CHESS_REPLY_POLL);
+            if let Ok(now) = self.board_view(board, play.is_flipped, capturer) {
+                *view = now;
+            }
+        }
+    }
+
     /// A picture of the screen as raw pixels, without the pointer, for the chess code.
     fn board_pixels(&self, capturer: &mut Option<ScreenCapturer>) -> Result<osd_capture::Pixels, String> {
         refuse_protected_app()?;
@@ -3089,7 +3166,7 @@ impl Worker {
         log: &mut CallLog,
         capturer: &mut Option<ScreenCapturer>,
     ) -> WatchEnd {
-        use osd_chess::board_watch::{Changes, Reply, changed_squares, find_reply};
+        use osd_chess::board_watch::{Reply, changed_squares, reply_shown};
         // Watching for a reply is a game going on: the session stays awake through it.
         self.shared.note_chess_game();
         // `cancel` is left as the drag left it: clearing it here could lose a stop given
@@ -3130,10 +3207,7 @@ impl Worker {
             };
             {
                 let first = first_look.get_or_insert_with(|| view.clone());
-                let since_move = changed_squares(before, &view);
-                let since_first_look = changed_squares(first, &view);
-                let changes = Changes { since_move: &since_move, since_first_look: &since_first_look };
-                let reply = find_reply(&play.before, play.own, changes, &play.marked);
+                let reply = reply_shown(&play.before, play.own, before, first, &view, &play.marked);
                 // A reading counts once the board has stopped moving: a piece on its way looks
                 // like no legal move, or like the wrong one. One no move explains must stay a
                 // while, since a menu or an animation can pass.
@@ -3145,11 +3219,16 @@ impl Worker {
                     }
                     _ => None,
                 };
-                let needed =
-                    if matches!(reply, Reply::Unclear) { CHESS_UNCLEAR_STILL } else { Duration::ZERO };
+                // Nor is a move given up on before the site had the time to show it.
+                let needed = if matches!(reply, Reply::Unclear | Reply::NotMade) {
+                    CHESS_UNCLEAR_STILL
+                } else {
+                    Duration::ZERO
+                };
                 if reply != Reply::NotYet && since.is_some_and(|since| since.elapsed() >= needed) {
                     let waited = started.elapsed().as_secs_f64();
                     let note = match reply {
+                        Reply::NotMade => "The board is as before the move: it was not made.".to_owned(),
                         Reply::Seen(mv) => format!("The opponent replied {} (seen on the board).", play.written_reply(mv)),
                         _ => "The board changed beyond your move, but the reply could not be told from it: read the move list and call again with `moves`.".to_owned(),
                     };
@@ -3161,11 +3240,15 @@ impl Worker {
                         "reply",
                         &format!(
                             "after {waited:.2} s (changed {}; since the first look {}): {}",
-                            names(&since_move),
-                            names(&since_first_look),
+                            names(&changed_squares(before, &view)),
+                            names(&changed_squares(first, &view)),
                             note.chars().take(CHESS_LOG_CHARS).collect::<String>()
                         ),
                     );
+                    // The caller drags again, or says why not.
+                    if reply == Reply::NotMade {
+                        return WatchEnd::NotMade;
+                    }
                     log.add_note(&format!("{note} "));
                     log.record_success();
                     return match reply {

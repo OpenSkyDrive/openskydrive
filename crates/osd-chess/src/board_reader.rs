@@ -1,0 +1,391 @@
+//! Reads what stands on each square of a board in a picture: nothing, a white piece or a
+//! black one.
+//!
+//! Comparing how squares look before and after a move misses changes: a site's highlight
+//! can cancel out the piece that arrived. What stands on a square does not depend on its
+//! highlight, and with the position known it is enough to tell every legal move apart: a
+//! move empties the square it leaves and puts its colour on the one it goes to.
+
+use crate::board_finder::{BoardBox, Picture};
+use crate::notation;
+use cozy_chess::{Board, Color, Move, Piece, Square};
+
+/// What stands on each square, as far as a picture tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    /// By square index, a1 first, h8 last.
+    squares: Vec<Option<Color>>,
+}
+
+/// What a reading says about a move and its reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveReading {
+    /// The board is as before the move: it was not made.
+    NotMade,
+    /// The move is on the board, and no reply yet.
+    Made,
+    /// The move and this reply are on the board.
+    Replied(Move),
+    /// The board shows neither: a piece on its way, or something over the board.
+    Unclear,
+}
+
+/// Samples taken across and down the part of a square where a piece stands.
+const SAMPLES: usize = 16;
+/// Where that part starts and ends, as shares of the square.
+const PIECE_SPAN: (f64, f64) = (0.14, 0.86);
+/// How far inside the square's edge its own colour is sampled, as a share of the square.
+const RING_INSET: f64 = 0.06;
+/// Samples along each side of that ring.
+const RING_SAMPLES: usize = 8;
+/// Two samples this close, summed over channels, are the same colour.
+const SAME_COLOUR: u32 = 36;
+/// Pieces are grey, from black to white: their channels are at most this far apart, while
+/// highlights, move dots and arrows are coloured.
+const MAX_TINT: u8 = 26;
+/// A grey this bright belongs to a white piece.
+const WHITE_FROM: u8 = 190;
+/// A grey this dark belongs to a black piece, or to a white one's outline.
+const BLACK_TO: u8 = 115;
+/// The least share of samples a piece covers.
+const MIN_PIECE_SHARE: f64 = 0.15;
+/// A piece is white when at least this share of its samples is bright: white pieces have
+/// dark outlines, and black ones thin bright lines. On lichess's pieces the white queen has
+/// the least, 0.46, and the black king the most of the black ones, 0.26.
+const MIN_WHITE_SHARE: f64 = 0.36;
+
+/// Reads the board at `board` in `picture`, seen from black's side when `is_flipped`.
+/// `None` when the board is not wholly in the picture.
+pub fn read(picture: &Picture<'_>, board: &BoardBox, is_flipped: bool) -> Option<Reading> {
+    if !picture.fits() {
+        return None;
+    }
+    let side = board.size / 8.0;
+    let squares = (0..64)
+        .map(|index| {
+            let (file, rank) = (index % 8, index / 8);
+            // Counted from the left and from the top of the picture.
+            let (column, row) = if is_flipped { (7 - file, rank) } else { (file, 7 - rank) };
+            let corner = (board.left + side * column as f64, board.top + side * row as f64);
+            piece_colour(picture, corner, side)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Reading { squares })
+}
+
+/// The colour of the piece on the square at `corner`, if one stands there. The outer
+/// `None` is for a square that is not in the picture.
+fn piece_colour(picture: &Picture<'_>, corner: (f64, f64), side: f64) -> Option<Option<Color>> {
+    let own_colour = square_colour(picture, corner, side)?;
+    let (mut bright, mut dark) = (0u32, 0u32);
+    for down in 0..SAMPLES {
+        for across in 0..SAMPLES {
+            let share = |step: usize| {
+                PIECE_SPAN.0 + (PIECE_SPAN.1 - PIECE_SPAN.0) * step as f64 / (SAMPLES - 1) as f64
+            };
+            let colour = picture.colour_at(corner.0 + side * share(across), corner.1 + side * share(down))?;
+            let least = colour.into_iter().min().unwrap_or_default();
+            let most = colour.into_iter().max().unwrap_or_default();
+            if most - least > MAX_TINT || difference(colour, own_colour) <= SAME_COLOUR {
+                continue;
+            }
+            if least >= WHITE_FROM {
+                bright += 1;
+            } else if most <= BLACK_TO {
+                dark += 1;
+            }
+        }
+    }
+    let covered = f64::from(bright + dark);
+    if covered < MIN_PIECE_SHARE * (SAMPLES * SAMPLES) as f64 {
+        return Some(None);
+    }
+    let is_white = f64::from(bright) >= MIN_WHITE_SHARE * covered;
+    Some(Some(if is_white { Color::White } else { Color::Black }))
+}
+
+/// A square's own colour, highlight included: the commonest one just inside its edge, where
+/// a piece or a coordinate covers little.
+fn square_colour(picture: &Picture<'_>, corner: (f64, f64), side: f64) -> Option<[u8; 3]> {
+    let (near, far) = (side * RING_INSET, side * (1.0 - RING_INSET));
+    let mut ring = Vec::with_capacity(RING_SAMPLES * 4);
+    for step in 0..RING_SAMPLES {
+        let along = near + (far - near) * step as f64 / (RING_SAMPLES - 1) as f64;
+        for (dx, dy) in [(along, near), (along, far), (near, along), (far, along)] {
+            ring.push(picture.colour_at(corner.0 + dx, corner.1 + dy)?);
+        }
+    }
+    ring.iter()
+        .max_by_key(|colour| ring.iter().filter(|other| difference(**colour, **other) <= SAME_COLOUR).count())
+        .copied()
+}
+
+fn difference(first: [u8; 3], second: [u8; 3]) -> u32 {
+    first.iter().zip(second).map(|(a, b)| u32::from(a.abs_diff(b))).sum()
+}
+
+impl Reading {
+    /// What stands on `square`.
+    pub fn on(&self, square: Square) -> Option<Color> {
+        self.squares.get(square as usize).copied().flatten()
+    }
+
+    /// The squares that do not show what `board` has on them.
+    pub fn differences(&self, board: &Board) -> Vec<Square> {
+        Square::ALL.into_iter().filter(|square| self.on(*square) != board.color_on(*square)).collect()
+    }
+
+    /// True when every square shows what `board` has on it.
+    pub fn shows(&self, board: &Board) -> bool {
+        Square::ALL.into_iter().all(|square| self.on(square) == board.color_on(square))
+    }
+
+    /// The squares that show `own` is about to be played in the wrong position: those that
+    /// differ from `board`, when they are the move's own or more than one. A single other
+    /// square may be a mark or a hint drawn over it, and does not stop the move.
+    pub fn contradictions(&self, board: &Board, own: Move) -> Vec<Square> {
+        let differences = self.differences(board);
+        let is_about_move = differences.iter().any(|square| [own.from, own.to].contains(square));
+        if is_about_move || differences.len() > 1 { differences } else { Vec::new() }
+    }
+
+    /// What the board shows of `own`, played in `before_own`, and of the reply to it. Only
+    /// for a board whose pieces can be read: see [`Self::shows`].
+    pub fn after_move(&self, before_own: &Board, own: Move) -> MoveReading {
+        if self.shows(before_own) {
+            return MoveReading::NotMade;
+        }
+        let mut after_own = before_own.clone();
+        if notation::play(&mut after_own, own).is_err() {
+            return MoveReading::Unclear;
+        }
+        if self.shows(&after_own) {
+            return MoveReading::Made;
+        }
+        let reply = notation::legal_moves(&after_own).into_iter().find(|reply| {
+            let mut after_reply = after_own.clone();
+            notation::play(&mut after_reply, *reply).is_ok() && self.shows(&after_reply)
+        });
+        // Promotions to different pieces look alike from here; the queen is nearly always it.
+        reply.map_or(MoveReading::Unclear, |reply| {
+            let queen = Move { promotion: Some(Piece::Queen), ..reply };
+            MoveReading::Replied(if reply.promotion.is_some() { queen } else { reply })
+        })
+    }
+
+    /// `squares` in words, as the board shows them: `b3 is empty, b6 has a black piece`.
+    pub fn describe(&self, squares: &[Square]) -> String {
+        squares
+            .iter()
+            .map(|square| match self.on(*square) {
+                None => format!("{square} is empty"),
+                Some(Color::White) => format!("{square} has a white piece"),
+                Some(Color::Black) => format!("{square} has a black piece"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board_watch::{self, Reply, changed_squares, view};
+
+    const SIDE: usize = 68;
+    const WIDTH: usize = SIDE * 8 + 40;
+    const MARGIN: usize = 20;
+    const BOARD: BoardBox = BoardBox { left: 20.0, top: 20.0, size: (SIDE * 8) as f64 };
+
+    /// Board colours: light, dark, and each of them highlighted.
+    struct Theme {
+        plain: [[u8; 3]; 2],
+        marked: [[u8; 3]; 2],
+    }
+
+    const BROWN: Theme =
+        Theme { plain: [[240, 217, 181], [181, 136, 99]], marked: [[205, 210, 106], [170, 162, 58]] };
+    const GREEN: Theme =
+        Theme { plain: [[235, 236, 208], [115, 149, 82]], marked: [[245, 246, 130], [185, 202, 67]] };
+
+    /// A picture of `board`: pieces as discs with an outline, `marked` squares highlighted.
+    fn paint(board: &Board, marked: &str, theme: &Theme, is_flipped: bool) -> Vec<u8> {
+        let mut data = vec![40u8; WIDTH * WIDTH * 4];
+        for square in Square::ALL {
+            let (file, rank) = (square as usize % 8, square as usize / 8);
+            let (column, row) = if is_flipped { (7 - file, rank) } else { (file, 7 - rank) };
+            let is_marked = marked.split_whitespace().any(|name| name == square.to_string());
+            let colours = if is_marked { theme.marked } else { theme.plain };
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    let middle = (SIDE / 2) as f64;
+                    let from_middle = (x as f64 - middle).hypot(y as f64 - middle) / SIDE as f64;
+                    let colour = match board.color_on(square) {
+                        Some(Color::White) if from_middle < 0.25 => [249, 249, 249],
+                        Some(Color::White) if from_middle < 0.29 => [30, 30, 30],
+                        Some(Color::Black) if from_middle < 0.04 => [236, 236, 236],
+                        Some(Color::Black) if from_middle < 0.29 => [87, 84, 82],
+                        _ => colours[(column + row) % 2],
+                    };
+                    let start = ((MARGIN + row * SIDE + y) * WIDTH + MARGIN + column * SIDE + x) * 4;
+                    data[start..start + 3].copy_from_slice(&colour);
+                }
+            }
+        }
+        data
+    }
+
+    fn picture(data: &[u8]) -> Picture<'_> {
+        Picture { width: WIDTH, height: WIDTH, bytes_per_pixel: 4, bytes_per_row: WIDTH * 4, data }
+    }
+
+    fn reading(board: &Board, marked: &str) -> Reading {
+        read(&picture(&paint(board, marked, &BROWN, false)), &BOARD, false).expect("a reading")
+    }
+
+    fn after(board: &Board, list: &str) -> Board {
+        let mut board = board.clone();
+        for word in list.split_whitespace() {
+            let mv = notation::parse_move(&board, word).expect(word);
+            notation::play(&mut board, mv).expect(word);
+        }
+        board
+    }
+
+    fn mv(board: &Board, word: &str) -> Move {
+        notation::parse_move(board, word).expect(word)
+    }
+
+    #[test]
+    fn pieces_are_read_from_both_sides_and_through_highlights() {
+        let board = after(&Board::default(), "e4 d5 exd5 Qxd5 Nc3");
+        for theme in [BROWN, GREEN] {
+            for is_flipped in [false, true] {
+                let data = paint(&board, "b1 c3 d5 e4 a5", &theme, is_flipped);
+                let reading = read(&picture(&data), &BOARD, is_flipped).expect("a reading");
+                assert_eq!(reading.differences(&board), Vec::new(), "flipped {is_flipped}");
+                assert!(reading.shows(&board));
+            }
+        }
+    }
+
+    #[test]
+    fn coloured_dots_are_not_pieces_and_a_board_off_the_picture_is_not_read() {
+        let board = Board::default();
+        let mut data = paint(&board, "", &BROWN, false);
+        // A green move dot in the middle of e4 (column 4, row 4 from the top).
+        for y in 0..20 {
+            for x in 0..20 {
+                let start = ((MARGIN + 4 * SIDE + 24 + y) * WIDTH + MARGIN + 4 * SIDE + 24 + x) * 4;
+                data[start..start + 3].copy_from_slice(&[100, 111, 64]);
+            }
+        }
+        assert!(read(&picture(&data), &BOARD, false).expect("a reading").shows(&board));
+        assert_eq!(read(&picture(&data), &BoardBox { left: 100.0, ..BOARD }, false), None);
+    }
+
+    #[test]
+    fn a_move_and_every_kind_of_reply_are_told_apart() {
+        let cases = [
+            ("", "e4", "e5"),
+            ("e4 d5", "exd5", "Qxd5"),
+            ("e4 e5 Nf3 Nc6 Bc4 Bc5 c3 Nf6 d3 d6", "Nbd2", "O-O"),
+            ("e4 a6 e5 a5", "d4", "a4"),
+            ("a3 e5 a4 e4", "d4", "exd3"),
+        ];
+        for (start, own, reply) in cases {
+            let board = after(&Board::default(), start);
+            let own_move = mv(&board, own);
+            let made = after(&board, own);
+            let replied = after(&made, reply);
+            assert_eq!(reading(&board, "").after_move(&board, own_move), MoveReading::NotMade, "{own}");
+            assert_eq!(reading(&made, "").after_move(&board, own_move), MoveReading::Made, "{own}");
+            assert_eq!(
+                reading(&replied, "").after_move(&board, own_move),
+                MoveReading::Replied(mv(&made, reply)),
+                "{reply}"
+            );
+        }
+        let board = Board::default();
+        let elsewhere = after(&board, "d4 d5 c4");
+        assert_eq!(reading(&elsewhere, "").after_move(&board, mv(&board, "e4")), MoveReading::Unclear);
+    }
+
+    #[test]
+    fn a_promotion_by_the_opponent_is_taken_for_a_queen() {
+        let board = Board::from_fen("8/8/8/8/8/K7/6p1/2k5 w - - 0 1", false).expect("fen");
+        let made = after(&board, "Ka4");
+        let replied = after(&made, "g1=N");
+        assert_eq!(
+            reading(&replied, "").after_move(&board, mv(&board, "Ka4")),
+            MoveReading::Replied(mv(&made, "g1=Q"))
+        );
+    }
+
+    /// The game of 2026-12-25: the bishop went from f8 to c5 while g7 lost its mark, and the
+    /// changed squares alone said Bg7.
+    #[test]
+    fn a_mark_leaving_a_square_is_not_taken_for_the_reply() {
+        let board = after(&Board::default(), "e4 c6 d4 d5 e5 f6 Nf3 fxe5 dxe5 Bf5 Nd4 e6 Nxf5 exf5 Bd3 g6");
+        let own = mv(&board, "O-O");
+        let made = after(&board, "O-O");
+        let shot = |position: &Board, marked: &str| {
+            view(&picture(&paint(position, marked, &GREEN, false)), &BOARD, false).expect("a view")
+        };
+        let before = shot(&board, "g7 g6");
+        let first = shot(&made, "e1 g1");
+        let now = shot(&after(&made, "Bc5"), "f8 c5");
+        let marked = [Square::G7, Square::G6];
+        assert_eq!(
+            board_watch::reply_shown(&board, own, &before, &first, &now, &marked),
+            Reply::Seen(mv(&made, "Bc5"))
+        );
+        assert_eq!(board_watch::reply_shown(&board, own, &before, &first, &first, &marked), Reply::NotYet);
+        assert_eq!(board_watch::reply_shown(&board, own, &before, &before, &before, &marked), Reply::NotMade);
+    }
+
+    #[test]
+    fn pieces_that_cannot_be_read_fall_back_to_the_changed_squares() {
+        let board = Board::default();
+        let made = after(&board, "e4");
+        // Pieces of a colour no piece has: nothing is read, but the squares still change.
+        let shot = |position: &Board| {
+            let mut data = paint(position, "", &BROWN, false);
+            for pixel in
+                data.as_chunks_mut::<4>().0.iter_mut().filter(|pixel| pixel[0] == pixel[2] || pixel[0] == 87)
+            {
+                pixel[..3].copy_from_slice(&[200, 30, 90]);
+            }
+            view(&picture(&data), &BOARD, false).expect("a view")
+        };
+        let (before, first, now) = (shot(&board), shot(&made), shot(&after(&made, "e5")));
+        assert!(!before.reading.shows(&board));
+        assert_eq!(changed_squares(&first, &now), [Square::E5, Square::E7]);
+        assert_eq!(
+            board_watch::reply_shown(&board, mv(&board, "e4"), &before, &first, &now, &[]),
+            Reply::Seen(mv(&made, "e5"))
+        );
+    }
+
+    #[test]
+    fn a_move_in_the_wrong_position_is_contradicted_and_one_odd_square_is_not() {
+        let board = after(&Board::default(), "e4 e5");
+        let own = mv(&board, "Nf3");
+        assert_eq!(reading(&board, "").contradictions(&board, own), Vec::new());
+        // The knight is not on g1 any more.
+        let shown = reading(&after(&board, "Nf3 Nc6"), "");
+        let squares = shown.contradictions(&board, own);
+        assert_eq!(squares, [Square::G1, Square::F3, Square::C6, Square::B8]);
+        assert_eq!(
+            shown.describe(&squares),
+            "g1 is empty, f3 has a white piece, c6 has a black piece, b8 is empty"
+        );
+        // One square elsewhere may be drawn over; the move's own may not.
+        let mut odd = reading(&board, "");
+        odd.squares[Square::A5 as usize] = Some(Color::Black);
+        assert_eq!(odd.contradictions(&board, own), Vec::new());
+        let mut covered = reading(&board, "");
+        covered.squares[Square::F3 as usize] = Some(Color::Black);
+        assert_eq!(covered.contradictions(&board, own), [Square::F3]);
+    }
+}
