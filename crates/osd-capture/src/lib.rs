@@ -54,6 +54,21 @@ pub struct PixelLayout {
     pub bytes_per_pixel: usize,
 }
 
+/// Where the colours start in a pixel of `bytes_per_pixel` bytes: after the alpha sample when
+/// that comes first in memory. Read as little-endian 32-bit words, a pixel's bytes are the
+/// other way round.
+fn colour_offset(bytes_per_pixel: usize, is_alpha_first: bool, is_little_endian: bool) -> usize {
+    usize::from(bytes_per_pixel == 4 && is_alpha_first != is_little_endian)
+}
+
+/// `samples` with each pixel's colours at its start: the first `offset` bytes are left out,
+/// and as many added at the end, so rows keep their length.
+fn colours_first(samples: &[u8], offset: usize) -> Vec<u8> {
+    let mut data = samples.get(offset..).unwrap_or_default().to_vec();
+    data.resize(samples.len(), u8::MAX);
+    data
+}
+
 /// Builds a coarse brightness map from raw pixels: each cell is the average of a few pixels
 /// spread over its part of the picture. Returns an empty map when the layout does not fit
 /// the data.
@@ -510,6 +525,20 @@ mod tests {
 
     fn frame(thumbnail: Vec<u8>) -> Frame {
         Frame { jpeg: Vec::new(), width: 2, height: 2, thumbnail }
+    }
+
+    #[test]
+    fn colours_come_first_whatever_the_order_in_memory() {
+        // Alpha, red, green, blue, as the screen's pictures come.
+        assert_eq!(colour_offset(4, true, false), 1);
+        // Blue, green, red, alpha.
+        assert_eq!(colour_offset(4, true, true), 0);
+        assert_eq!(colour_offset(4, false, false), 0);
+        assert_eq!(colour_offset(4, false, true), 1);
+        assert_eq!(colour_offset(3, true, false), 0, "no alpha to skip");
+        assert_eq!(colours_first(&[255, 1, 2, 3, 255, 4, 5, 6], 1), [1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(colours_first(&[1, 2, 3, 255], 0), [1, 2, 3, 255]);
+        assert_eq!(colours_first(&[], 1), Vec::<u8>::new());
     }
 
     fn layout(width: usize, height: usize) -> PixelLayout {

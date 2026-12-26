@@ -9,6 +9,7 @@
 /// The piece kinds, as a promotion names them.
 pub use cozy_chess::{Move, Piece, Square};
 pub mod board_finder;
+pub mod board_reader;
 pub mod board_watch;
 pub mod notation;
 pub mod stockfish;

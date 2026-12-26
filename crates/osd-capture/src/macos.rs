@@ -1,11 +1,14 @@
 //! Capture of the primary display through ScreenCaptureKit.
 
-use crate::{CaptureError, Frame, PixelLayout, Pixels, Region, TextLevel, picture_size, thumbnail};
+use crate::{
+    CaptureError, Frame, PixelLayout, Pixels, Region, TextLevel, colour_offset, colours_first, picture_size,
+    thumbnail,
+};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
+use objc2_app_kit::{NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGImage, CGMainDisplayID};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber};
@@ -331,7 +334,13 @@ fn raw_pixels(image: &CGImage) -> Result<Pixels, CaptureError> {
     // SAFETY: as in `brightness_map`: `bitmapData` points to `bytesPerRow * pixelsHigh` bytes
     // owned by the bitmap, which outlives this borrow, and `len` fits in `isize`.
     let samples = unsafe { std::slice::from_raw_parts(data, len) };
-    Ok(Pixels { layout, data: samples.to_vec() })
+    let format = bitmap.bitmapFormat();
+    let offset = colour_offset(
+        layout.bytes_per_pixel,
+        format.contains(NSBitmapFormat::AlphaFirst),
+        format.contains(NSBitmapFormat::ThirtyTwoBitLittleEndian),
+    );
+    Ok(Pixels { layout, data: colours_first(samples, offset) })
 }
 
 /// The text Vision reads in an encoded picture (`image`, a JPEG or PNG), one entry per line,
