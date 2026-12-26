@@ -1,0 +1,794 @@
+//! The `start` subcommand: a live session with the realtime model.
+//!
+//! Threads: the main thread waits for the session to end; a network thread runs the
+//! connection; a conductor thread reacts to the model's events; a worker thread executes
+//! commands one at a time and takes pictures.
+//!
+//! Interruption works through turns. Every time the person starts speaking the turn number
+//! goes up. Each batch of commands belongs to the turn in which it began, and work from an
+//! earlier turn is never executed.
+
+use crate::InputBackend;
+use crate::StartOptions;
+use crate::batch::{self, CallLog};
+use crate::gate;
+use crate::live_shared::{
+    CONFIRM_WAIT, Capture, Conductor, HiddenApp, Locator, MAX_PLAYBACK_WAIT, Shared, Work, Worker, lock,
+    release, spawn_cursor_mood, spawn_network, spawn_screen_watch,
+};
+use crate::session_log;
+use anyhow::Context;
+use osd_capture::{CaptureError, Region, ScreenCapturer};
+use osd_capture::{ChangeDetector, Frame};
+use osd_command::{Command, Modifiers, MouseButton, Point};
+use osd_engine::locate::LocateClient;
+use osd_engine::protocol::SessionSettings;
+use osd_engine::realtime::{ApiKey, RealtimeConfig};
+use osd_engine::task_desk::TaskDesk;
+use osd_engine::{EngineInput, SAMPLE_RATE, instructions};
+use osd_input::linux::{LinuxEventSink, UinputEventSink, monitor_physical_input};
+use osd_input::{EventSink, Executor, ExecutorConfig, InputError, MouseAction, PictureGeometry, ScreenPoint};
+use osd_overlay::install;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::unbounded_channel;
+
+/// The Linux input sink: the portal backend or the uinput backend, chosen by a flag.
+enum SessionSink {
+    Portal(LinuxEventSink),
+    Uinput(UinputEventSink),
+}
+
+impl SessionSink {
+    /// Sets the picture size commands use, so absolute moves scale onto the
+    /// input session's stream. The uinput backend is absolute already.
+    fn set_picture_size(&mut self, size: (u32, u32)) {
+        match self {
+            SessionSink::Portal(sink) => sink.set_picture_size(size),
+            SessionSink::Uinput(_) => {}
+        }
+    }
+}
+
+impl EventSink for SessionSink {
+    fn pointer_position(&mut self) -> Result<ScreenPoint, InputError> {
+        match self {
+            SessionSink::Portal(sink) => sink.pointer_position(),
+            SessionSink::Uinput(sink) => sink.pointer_position(),
+        }
+    }
+
+    fn mouse(
+        &mut self,
+        action: MouseAction,
+        button: MouseButton,
+        at: ScreenPoint,
+        click_count: u8,
+        modifiers: Modifiers,
+    ) -> Result<(), InputError> {
+        match self {
+            SessionSink::Portal(sink) => sink.mouse(action, button, at, click_count, modifiers),
+            SessionSink::Uinput(sink) => sink.mouse(action, button, at, click_count, modifiers),
+        }
+    }
+
+    fn key(&mut self, keycode: u16, is_down: bool, modifiers: Modifiers) -> Result<(), InputError> {
+        match self {
+            SessionSink::Portal(sink) => sink.key(keycode, is_down, modifiers),
+            SessionSink::Uinput(sink) => sink.key(keycode, is_down, modifiers),
+        }
+    }
+
+    fn type_character(&mut self, character: char) -> Result<(), InputError> {
+        match self {
+            SessionSink::Portal(sink) => sink.type_character(character),
+            SessionSink::Uinput(sink) => sink.type_character(character),
+        }
+    }
+
+    fn scroll(&mut self, dy: i32, dx: i32, modifiers: Modifiers) -> Result<(), InputError> {
+        match self {
+            SessionSink::Portal(sink) => sink.scroll(dy, dx, modifiers),
+            SessionSink::Uinput(sink) => sink.scroll(dy, dx, modifiers),
+        }
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        match self {
+            SessionSink::Portal(sink) => sink.pause(duration),
+            SessionSink::Uinput(sink) => sink.pause(duration),
+        }
+    }
+}
+
+/// The shared executor, for the Linux input sinks.
+type SharedExecutor = Arc<Mutex<Executor<SessionSink>>>;
+
+/// Set once the process is exiting on a signal. Nothing may clear the executor's cancel flag
+/// after this.
+static IS_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Runs a live session until the connection ends or the process is interrupted.
+///
+/// # Errors
+/// Returns an error when a permission, the API key, the screen or an audio device is missing.
+pub fn run(options: StartOptions) -> anyhow::Result<()> {
+    let api_key = load_api_key(&options.keychain_service, &options.keychain_account)?;
+    run_with_key(options, api_key)
+}
+
+/// Ends the process after a failure that ends the session, but only after the GTK
+/// loop has stopped. Exiting from a worker thread while the overlay redraws can
+/// race the Cairo/GLib teardown and crash the main thread, so the loop is asked
+/// to quit on its own thread and we wait for it before exiting.
+fn exit_on_failure(reason: &str) -> ! {
+    session_log::record("error", reason);
+    tracing::error!(reason, "session failed");
+    osd_overlay::request_shutdown(1);
+    let _ = osd_overlay::wait_shutdown_timeout(Duration::from_secs(2));
+    std::process::exit(1)
+}
+
+pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
+    // Linux has no wake word: the microphone is always listening when the session runs.
+    if options.wake_word {
+        anyhow::bail!("--wake-word is not available on Linux: there is no speech recognition here");
+    }
+    if options.talk_key {
+        anyhow::bail!("--talk-key is not available on Linux: there is no speech recognition here");
+    }
+    if options.say.is_some() && options.wake_word {
+        anyhow::bail!("--say starts a request at once, so it cannot be used with --wake-word");
+    }
+
+    // The KWin bridge can refuse input when a protected app is frontmost, but a
+    // PipeWire screencast stream cannot exclude windows, so a password manager or
+    // system password prompt that is visible may still appear in pictures. Warn
+    // the person once at session start.
+    if is_running_on_wayland() {
+        tracing::warn!(
+            "running on Wayland: the KWin frontmost guard can refuse input when a password \
+             manager is frontmost, but a PipeWire screencast stream cannot exclude windows, \
+             so a password manager or system password prompt that is visible may appear in \
+             pictures. Close sensitive apps before starting a session."
+        );
+    }
+    // Start the KWin frontmost bridge before the worker can take any risky action.
+    crate::kwin_frontmost::start();
+
+    // Linux has no display configuration to read, so the picture is `picture_width`
+    // pixels wide and 16:9 tall; the first capture reports the real size.
+    let width = options.picture_width;
+    let height = width * 9 / 16;
+
+    if !options.no_log {
+        match session_log::start() {
+            Ok(path) => tracing::info!(path = %path.display(), "session log"),
+            Err(error) => tracing::warn!(%error, "no session log will be written"),
+        }
+    }
+    session_log::record(
+        "start",
+        &format!(
+            "version {} model {} voice {} picture {width}x{height} audio {} backend {}",
+            env!("CARGO_PKG_VERSION"),
+            options.model,
+            options.voice,
+            if options.no_audio { "off" } else { "on" },
+            options.input_backend,
+        ),
+    );
+    let geometry = PictureGeometry {
+        display_origin: ScreenPoint { x: 0.0, y: 0.0 },
+        points_per_pixel: 1.0,
+        width: width as f64,
+        height: height as f64,
+    };
+    let sink = open_sink(options.input_backend, (width, height))?;
+    let executor = Executor::new(sink, geometry, ExecutorConfig::default());
+    let cancel = executor.cancel_flag();
+    let executor: SharedExecutor = Arc::new(Mutex::new(executor));
+    release_input_on_interrupt(Some(Arc::clone(&executor)))?;
+
+    let overlay = install(geometry.points_per_pixel).context("there is no screen to draw the overlay on")?;
+    if options.record {
+        // Safe for the model's pictures: the capturer leaves this app's windows out.
+        overlay.set_visible_in_recordings(true);
+    }
+    overlay.set_cursor_enabled(!options.no_cursor);
+    // The cursor starts where the pointer is; from then on it goes where the assistant acts.
+    match lock(&executor).pointer_in_picture() {
+        Ok(pointer) => overlay.set_cursor(pointer),
+        Err(error) => tracing::warn!(%error, "the cursor could not be placed yet"),
+    }
+
+    let (inputs, engine_inputs) = unbounded_channel();
+    let shared = Arc::new(Shared {
+        has_person_typed: AtomicBool::new(false),
+        has_person_moved_pointer: AtomicBool::new(false),
+        is_executing: AtomicBool::new(false),
+        is_watch_queued: AtomicBool::new(false),
+        is_held: AtomicBool::new(false),
+        is_reply_expected: AtomicBool::new(false),
+        is_replying: AtomicBool::new(false),
+        is_person_speaking: AtomicBool::new(false),
+        is_looking: AtomicBool::new(false),
+        is_asleep: AtomicBool::new(false),
+        inputs,
+        turn: AtomicU64::new(0),
+        cancel,
+        task: Mutex::new(TaskDesk::default()),
+        started: Instant::now(),
+    });
+    let (signals, signal_queue) = mpsc::channel();
+
+    // Watches the person's own key presses and pointer movement without grabbing
+    // anything, so a takeover ends a running batch. Held until the app exits: the
+    // watcher stops when dropped.
+    let _input_monitor = monitor_physical_input(
+        {
+            let shared = Arc::clone(&shared);
+            move || {
+                shared.has_person_typed.store(true, Ordering::SeqCst);
+                if shared.is_executing.load(Ordering::SeqCst) {
+                    shared.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+        },
+        {
+            let shared = Arc::clone(&shared);
+            move || {
+                shared.has_person_moved_pointer.store(true, Ordering::SeqCst);
+                if shared.is_executing.load(Ordering::SeqCst) {
+                    shared.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+        },
+    );
+    if _input_monitor.is_none() {
+        session_log::record("error", "the physical input monitor could not start");
+        tracing::warn!(
+            "the physical input monitor could not start (no readable device in /dev/input; \
+             the input group is needed); key presses and pointer movement will not end a running batch"
+        );
+    }
+
+    let is_ready = Arc::new(AtomicBool::new(false));
+    // The streams stop when dropped, so they are held until the app exits.
+    let audio = if options.no_audio {
+        None
+    } else {
+        Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation)?)
+    };
+    let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
+    spawn_cursor_mood(
+        overlay,
+        Arc::clone(&shared),
+        audio.as_ref().map(osd_audio::AudioIo::playback),
+        MOOD_INTERVAL,
+    );
+
+    let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
+        api_key: api_key.clone(),
+        model: options.locator_model.trim().to_owned(),
+        client: LocateClient::new(),
+        is_broken: AtomicBool::new(false),
+        refusals: AtomicU32::new(0),
+    });
+    // Started before the session, which offers their tools from its first message.
+    let (toolbox, tools) = match options.mcp_config.as_deref() {
+        Some(path) => {
+            let (toolbox, tools, notes) = crate::toolbox::Toolbox::start(path)?;
+            for note in &notes {
+                session_log::record("mcp", note);
+                eprintln!("openskydrive: {note}");
+            }
+            session_log::record("mcp", &format!("{} added tools", tools.len()));
+            (Some(toolbox), tools)
+        }
+        None => (None, Vec::new()),
+    };
+    let mut model_instructions = instructions::build(width, height, locator.is_some());
+    if !tools.is_empty() {
+        model_instructions.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
+    }
+    let config = RealtimeConfig {
+        api_key,
+        model: options.model.clone(),
+        settings: SessionSettings {
+            instructions: model_instructions,
+            voice: options.voice.clone(),
+            tools,
+            is_text_only: false,
+        },
+        max_session: (options.session_minutes > 0.0)
+            .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
+    };
+    // Without sound every reply is written, whatever was chosen before; with sound the
+    // default is spoken (Linux has no persisted reply setting yet).
+    let initial_reply_mode = if options.no_audio {
+        osd_engine::reply_mode::ReplyMode::Text
+    } else {
+        osd_engine::reply_mode::ReplyMode::Voice
+    };
+    spawn_network(
+        config,
+        osd_engine::reply_mode::SharedReplyMode::new(initial_reply_mode),
+        engine_inputs,
+        // A scripted run has nobody to ask again, so it ends with an error instead.
+        !options.exit_when_idle,
+        Arc::clone(&executor),
+        Arc::clone(&shared.cancel),
+        signals.clone(),
+        &IS_SHUTTING_DOWN,
+        exit_on_failure,
+    );
+
+    let (work, work_queue) = mpsc::channel();
+    let worker = Worker {
+        geometry: Mutex::new(geometry),
+        executor: Arc::clone(&executor),
+        overlay,
+        shared: Arc::clone(&shared),
+        picture_width: options.picture_width,
+        locator,
+        toolbox: toolbox.map(std::cell::RefCell::new),
+        pre: linux_pre_execute,
+        _hooks: std::marker::PhantomData,
+    };
+    std::thread::spawn(move || worker.run(work_queue));
+    spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
+    let should_check_for_update = !options.no_update_check;
+    let let_go = {
+        let executor = Arc::clone(&executor);
+        Box::new(move || release(&executor))
+    };
+    let conductor = Conductor {
+        shared,
+        work,
+        playback,
+        let_go,
+        is_shutting_down: &IS_SHUTTING_DOWN,
+        options,
+        is_ready,
+        call_turns: HashMap::new(),
+        gate: gate::Gate::default(),
+        signals: signals.clone(),
+        transcript: batch::Transcript::default(),
+        has_started: false,
+        is_reply_active: false,
+        is_reply_interrupted: false,
+    };
+    std::thread::spawn(move || conductor.run(signal_queue).end_process(exit_on_failure));
+
+    if should_check_for_update {
+        let newer_version = Arc::new(std::sync::OnceLock::new());
+        // On its own thread: the answer only matters to the menu, and never delays a session.
+        let newer_version = Arc::clone(&newer_version);
+        std::thread::spawn(move || {
+            if let Some(version) = osd_engine::update::check(env!("CARGO_PKG_VERSION")) {
+                session_log::record("update", &format!("version {version} is available"));
+                let _ = newer_version.set(version);
+            }
+        });
+    }
+    // The main thread runs the GTK loop: the overlay and the confirm chip draw and take
+    // clicks on it. It never returns.
+    osd_overlay::run_event_loop();
+}
+
+/// Reads the API key. The environment comes first. With the default item names, the key
+/// pasted into the app comes next, so that a key entered in setup is the one used. Last is
+/// the keychain item named by `service` and `account`, read through the system's own
+/// `security` tool, which the keychain already trusts to read an item made on the command
+/// line. When an item is named, the app's own key is never used in its place: a mistyped name
+/// must not start a session on another key.
+pub(crate) fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
+    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+        let key = ApiKey::new(&key);
+        if !key.is_empty() {
+            return Ok(key);
+        }
+    }
+    let is_default_item =
+        service == crate::DEFAULT_KEYCHAIN_SERVICE && account == crate::DEFAULT_KEYCHAIN_ACCOUNT;
+    if is_default_item && let Some(key) = crate::key_store::load() {
+        return Ok(ApiKey::new(&key));
+    }
+    anyhow::bail!(
+        "no OpenAI API key: set OPENAI_API_KEY, or store one in the key store (service `{service}`, account `{account}`)"
+    )
+}
+
+/// Starts the microphone and speaker. With echo cancellation the microphone stays open all
+/// the time. Without it the microphone sends silence while the model is speaking, because
+/// the model would otherwise hear and interrupt itself.
+/// Nothing is sent before the session is ready, so speech can never reach a session that
+/// does not have its instructions yet.
+fn start_audio(
+    shared: &Arc<Shared>,
+    is_ready: Arc<AtomicBool>,
+    should_cancel_echo: bool,
+) -> anyhow::Result<osd_audio::AudioIo> {
+    // Filled in once the audio has started: the speaker's queue when the microphone must be
+    // muted while it plays, nothing when echo cancellation makes that unnecessary.
+    let mute_slot: Arc<Mutex<Option<osd_audio::Playback>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&mute_slot);
+    let inputs = shared.inputs.clone();
+    let audio = osd_audio::start(SAMPLE_RATE, should_cancel_echo, move |samples| {
+        let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
+        let samples = if is_speaking == Some(true) { vec![0; samples.len()] } else { samples };
+        if !is_ready.load(Ordering::SeqCst) {
+            return;
+        }
+        // A closed channel means the session is over; the audio thread just stops sending.
+        let _ = inputs.send(EngineInput::Audio(samples));
+    })
+    .context("could not start audio; check the Microphone permission")?;
+    let is_echo_cancelled = audio.is_echo_cancelled();
+    if !is_echo_cancelled && let Ok(mut slot) = mute_slot.lock() {
+        *slot = Some(audio.playback());
+    }
+    session_log::record(
+        "audio",
+        if is_echo_cancelled { "echo cancellation on" } else { "echo cancellation off" },
+    );
+    tracing::info!(is_echo_cancelled, "audio started");
+    Ok(audio)
+}
+
+/// How often the cursor's mood is brought up to date.
+const MOOD_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Exit status used when the process is interrupted by a signal, following shell convention.
+const INTERRUPTED_EXIT_CODE: i32 = 130;
+
+/// On Ctrl-C or termination, stops execution and lifts every held key and button.
+fn release_input_on_interrupt(executor: Option<SharedExecutor>) -> anyhow::Result<()> {
+    // The flag is fetched now, while nothing else holds the lock: at interrupt time a running
+    // command may be holding it, and setting the flag is what makes that command let go.
+    let cancel = executor.as_ref().map(|executor| lock(executor).cancel_flag());
+    ctrlc::set_handler(move || {
+        IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        crate::session_log::record("end", "stopped by a signal");
+        if let (Some(executor), Some(cancel)) = (&executor, &cancel) {
+            cancel.store(true, Ordering::Relaxed);
+            if let Err(error) = lock(executor).release_all() {
+                tracing::error!(%error, "could not release held input");
+            }
+        }
+        std::process::exit(INTERRUPTED_EXIT_CODE);
+    })
+    .context("could not install the interrupt handler")
+}
+
+/// Opens the input sink for the chosen backend.
+fn open_sink(backend: InputBackend, picture: (u32, u32)) -> anyhow::Result<SessionSink> {
+    let centre = ScreenPoint { x: f64::from(picture.0) / 2.0, y: f64::from(picture.1) / 2.0 };
+    match backend {
+        InputBackend::Portal => Ok(SessionSink::Portal(
+            LinuxEventSink::new(centre, picture).context("could not open the portal input backend")?,
+        )),
+        InputBackend::Uinput => Ok(SessionSink::Uinput(
+            UinputEventSink::new(centre, picture)
+                .context("could not open the uinput input backend; run the uinput setup first")?,
+        )),
+    }
+}
+
+/// The frontmost app id when the KWin bridge is healthy and a window is
+/// active. The bridge reports the Wayland app id, not a display name.
+fn protected_frontmost_app() -> Option<String> {
+    crate::kwin_frontmost::protected_frontmost_app()
+}
+
+/// The frontmost app id for the result, when the bridge is healthy.
+fn frontmost_app_name() -> Option<String> {
+    crate::kwin_frontmost::frontmost_app_name()
+}
+
+/// Refuses to go on while an app that holds secrets is frontmost. Fails closed
+/// when the KWin bridge is unhealthy or has not reported a window yet.
+fn refuse_protected_app() -> Result<(), String> {
+    crate::kwin_frontmost::refuse_protected_app()
+}
+
+impl Conductor {
+    /// Carries out what the gate decided about a sound from the microphone.
+    /// Waits for the spoken answer to finish playing, lingers, and exits.
+    pub(crate) fn exit_after_playback(&self) -> ! {
+        // Nothing after this point can end a pause, so the rest of the answer is played now.
+        self.set_held(false);
+        let deadline = Instant::now() + MAX_PLAYBACK_WAIT;
+        while self.playback.as_ref().is_some_and(osd_audio::Playback::is_active) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs_f64(self.options.linger.min(600.0)));
+        std::process::exit(0);
+    }
+}
+
+/// The Linux platform hooks: the KWin frontmost bridge feeds the guard.
+struct LinuxHooks;
+
+impl crate::live_shared::SessionHooks for LinuxHooks {
+    fn is_shutting_down() -> &'static AtomicBool {
+        &IS_SHUTTING_DOWN
+    }
+    fn exit_on_failure(reason: &str) -> ! {
+        crate::live_linux::exit_on_failure(reason)
+    }
+    fn refuse_protected_app() -> Result<(), String> {
+        crate::live_linux::refuse_protected_app()
+    }
+    fn protected_frontmost_app() -> Option<String> {
+        crate::kwin_frontmost::protected_frontmost_app()
+    }
+    fn frontmost_app_name() -> Option<String> {
+        crate::kwin_frontmost::frontmost_app_name()
+    }
+    fn preflight_aim() -> Result<(), String> {
+        Err("aimed actions are not available on Linux".to_owned())
+    }
+    fn inspect(geometry: PictureGeometry) -> Result<String, String> {
+        crate::live_linux::inspect(geometry)
+    }
+}
+
+/// Reads the front window as text for the `inspect` command.
+///
+/// The KWin guard refuses protected apps and fails closed when it is not ready; AT-SPI
+/// then supplies the window and its controls. The geometry is the session's, so the frames
+/// in the text are in picture pixels.
+pub(crate) fn inspect(geometry: PictureGeometry) -> Result<String, String> {
+    crate::kwin_frontmost::refuse_protected_app().map_err(|error| error.to_string())?;
+    let app_id = crate::kwin_frontmost::frontmost_app_name().ok_or_else(|| {
+        "the KWin frontmost guard is not ready; enable the OpenSkyDrive KWin script or start a session"
+            .to_owned()
+    })?;
+    let snapshot = osd_inspect::linux::snapshot_for_app(&app_id).map_err(|error| error.to_string())?;
+    Ok(osd_inspect::render(&snapshot, to_picture(geometry), osd_inspect::RenderLimits::default()))
+}
+
+/// Converts a screen frame to picture pixels, clipped to the picture, or `None` when it
+/// lies outside it.
+fn to_picture(geometry: PictureGeometry) -> impl Fn(osd_inspect::Frame) -> Option<[i64; 4]> {
+    move |frame| {
+        let top_left = geometry.to_picture(ScreenPoint { x: frame.x, y: frame.y });
+        let bottom_right =
+            geometry.to_picture(ScreenPoint { x: frame.x + frame.width, y: frame.y + frame.height });
+        if bottom_right.x <= 0.0
+            || bottom_right.y <= 0.0
+            || top_left.x >= geometry.width
+            || top_left.y >= geometry.height
+        {
+            return None;
+        }
+        Some([
+            top_left.x.max(0.0).round() as i64,
+            top_left.y.max(0.0).round() as i64,
+            bottom_right.x.min(geometry.width).round() as i64,
+            bottom_right.y.min(geometry.height).round() as i64,
+        ])
+    }
+}
+
+/// Refuses a key chord that is risky by itself (sending, deleting and so on): Linux has
+/// no confirmation UI, so these fail closed instead of running unapproved. Plain Return
+/// and Space are left alone: the focused control cannot be read on Linux, and refusing
+/// them would stop every search and form.
+fn refuse_risky_keys(command: &Command, held: Modifiers) -> Result<(), String> {
+    let chords: &[osd_command::KeyChord] = match command {
+        Command::Press(chord) => std::slice::from_ref(chord),
+        Command::Keys { chords, .. } => chords,
+        _ => return Ok(()),
+    };
+    match chords.iter().find_map(|chord| crate::risk::risk_in_keys(chord, held)) {
+        Some(risk) => {
+            Err(format!("refused: this key step could {} and Linux cannot ask for approval", risk.describe()))
+        }
+        None => Ok(()),
+    }
+}
+
+/// The risk a command may carry, when it cannot be ruled out on Linux. There is no
+/// accessibility API to read the control under the pointer or the one focused, so any
+/// step that could activate a control is treated as unread and asked about; only steps
+/// that activate nothing, or whose risk is known from the key combination, are classified.
+fn unconfirmed_risk(command: &Command, held: Modifiers) -> Option<crate::risk::Risk> {
+    use crate::risk::Risk;
+    let for_chord = |chord: &osd_command::KeyChord| {
+        crate::risk::risk_in_keys(chord, held)
+            .or_else(|| crate::risk::is_activating_key(chord, held).then_some(Risk::Unread))
+    };
+    match command {
+        // Moving and drawing activate nothing.
+        Command::Move { .. } | Command::Zoom(_) | Command::Stop | Command::Release => None,
+        Command::Press(chord) => for_chord(chord),
+        Command::Keys { chords, .. } => chords.iter().find_map(for_chord),
+        Command::Hold(osd_command::HoldTarget::Key(chord)) => for_chord(chord),
+        // A held button over any control clicks it however the hold ends.
+        Command::Hold(osd_command::HoldTarget::Button(_)) => Some(Risk::Unread),
+        // A click, drag or scroll could work any control, and none can be read.
+        Command::Click { .. } | Command::Drag { .. } | Command::Scroll { .. } => Some(Risk::Unread),
+        // Everything else (typing, opening, finding) is refused or handled before acting.
+        _ => None,
+    }
+}
+
+/// The Linux PipeWire/portal capturer as the shared worker's capturer.
+impl Capture for ScreenCapturer {
+    fn new(max_width: u32, is_hidden: HiddenApp) -> Result<Self, CaptureError> {
+        ScreenCapturer::new(max_width, is_hidden)
+    }
+    fn capture(&self) -> Result<Frame, CaptureError> {
+        self.capture()
+    }
+    fn capture_region(&self, region: Region, _shows_cursor: bool) -> Result<Frame, CaptureError> {
+        self.capture_region(region)
+    }
+}
+
+impl Worker<SessionSink, LinuxHooks, ScreenCapturer> {
+    worker_run!();
+}
+
+/// Returns true when the session is running under a Wayland compositor.
+///
+/// Detected from the `XDG_SESSION_TYPE` environment variable (set by most display
+/// managers) and the presence of `WAYLAND_DISPLAY`. Neither check is perfect — a
+/// nested X11 session inside Wayland could report either way — but together they
+/// catch the common case well enough to warn the person once at session start.
+fn is_running_on_wayland() -> bool {
+    std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::live_shared::expects_reply_for_call;
+
+    #[test]
+    fn stale_call_finished_does_not_expect_a_reply() {
+        assert!(expects_reply_for_call(4, 4));
+        assert!(!expects_reply_for_call(3, 4));
+    }
+
+    use super::*;
+
+    #[test]
+    fn refuse_protected_app_fails_closed_on_linux() {
+        // With no KWin bridge/frontmost report, every risky action must be
+        // refused rather than silently allowed.
+        assert!(refuse_protected_app().is_err());
+        assert_eq!(
+            refuse_protected_app().expect_err("frontmost detection should be an error"),
+            "frontmost detection is unavailable; risky actions are refused"
+        );
+    }
+
+    #[test]
+    fn activations_that_cannot_be_read_are_asked_about() {
+        use crate::risk::Risk;
+        let held = Modifiers::default();
+        let click = Command::Click { button: MouseButton::Left, count: 1, at: None };
+        assert_eq!(unconfirmed_risk(&click, held), Some(Risk::Unread));
+        let scroll = Command::Scroll { dy: 100, dx: 0 };
+        assert_eq!(unconfirmed_risk(&scroll, held), Some(Risk::Unread));
+        let hold = Command::Hold(osd_command::HoldTarget::Button(MouseButton::Left));
+        assert_eq!(unconfirmed_risk(&hold, held), Some(Risk::Unread));
+        // Return could work any focused button.
+        let enter = Command::Press(osd_command::KeyChord::parse("return").expect("parses"));
+        assert_eq!(unconfirmed_risk(&enter, held), Some(Risk::Unread));
+        // A plain shortcut activates nothing.
+        let copy = Command::Press(osd_command::KeyChord::parse("cmd+c").expect("parses"));
+        assert_eq!(unconfirmed_risk(&copy, held), None);
+        // The known risky combinations are named.
+        let send = Command::Press(osd_command::KeyChord::parse("cmd+return").expect("parses"));
+        assert_eq!(unconfirmed_risk(&send, held), Some(Risk::Send));
+        // Moving activates nothing.
+        let move_ = Command::Move {
+            target: osd_command::MoveTarget::Absolute(osd_command::Point::new(10.0, 20.0)),
+            speed: None,
+        };
+        assert_eq!(unconfirmed_risk(&move_, held), None);
+    }
+
+    #[test]
+    fn risky_key_chords_are_refused_on_linux() {
+        let held = Modifiers::default();
+        for risky in ["cmd+return", "cmd+shift+d", "cmd+delete"] {
+            let command = Command::Press(osd_command::KeyChord::parse(risky).expect("parses"));
+            assert!(refuse_risky_keys(&command, held).is_err(), "{risky} must be refused");
+        }
+        for safe in ["return", "ctrl+c", "cmd+c"] {
+            let command = Command::Press(osd_command::KeyChord::parse(safe).expect("parses"));
+            assert!(refuse_risky_keys(&command, held).is_ok(), "{safe} must run");
+        }
+        // A held Command counts down for the keys pressed with it.
+        let held_command = Modifiers { command: true, ..Modifiers::default() };
+        let command = Command::Press(osd_command::KeyChord::parse("return").expect("parses"));
+        assert!(refuse_risky_keys(&command, held_command).is_err());
+    }
+
+    #[test]
+    fn is_running_on_wayland_runs_without_panic() {
+        // Reads only environment variables; never mutates global state.
+        let _ = is_running_on_wayland();
+    }
+}
+
+#[allow(clippy::items_after_test_module)]
+impl crate::live_shared::ConfirmRisky for LinuxHooks {
+    fn confirm<S: EventSink + Send + 'static, C: Capture>(
+        worker: &Worker<S, Self, C>,
+        command: &Command,
+        turn: u64,
+        _log: &batch::CallLog,
+    ) -> Result<Option<Point>, String> {
+        let held = lock(&worker.executor).held_modifiers();
+        let Some(risk) = unconfirmed_risk(command, held) else {
+            return Ok(None);
+        };
+        let should_stop = || {
+            <Self as crate::live_shared::SessionHooks>::is_shutting_down().load(Ordering::SeqCst)
+                || worker.is_stale(turn)
+        };
+        session_log::record("confirm", &format!("asked to {}", risk.describe()));
+        let is_allowed = worker.overlay.ask(&crate::risk::question(risk, None), CONFIRM_WAIT, &should_stop);
+        session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+        if should_stop() {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if !is_allowed {
+            return Err(format!(
+                "the person did not allow this step ({}), so it was not done; do not try it another way, ask them instead",
+                risk.describe()
+            ));
+        }
+        Ok(None)
+    }
+}
+
+fn linux_pre_execute(
+    worker: &Worker<SessionSink, LinuxHooks, ScreenCapturer>,
+    command: &Command,
+    _turn: u64,
+    _log: &mut CallLog,
+    _capturer: &mut Option<ScreenCapturer>,
+) -> Option<Result<(), String>> {
+    // The input sink scales picture coordinates onto its own combined-session
+    // stream, so it needs the same geometry the executor maps coordinates with,
+    // which is updated from the first frame. The capture and input portals are
+    // separate sessions, so the pointer side no longer takes its stream from
+    // the capturer.
+    {
+        let mut executor = lock(&worker.executor);
+        let picture = (
+            executor.geometry().width.round().max(1.0) as u32,
+            executor.geometry().height.round().max(1.0) as u32,
+        );
+        executor.sink_mut().set_picture_size(picture);
+    }
+    if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_)) {
+        // Opening apps and web addresses and arranging windows needs the frontmost app;
+        // inspect is handled separately and reads the same frontmost window through AT-SPI.
+        return Some(Err(
+            "opening apps, opening web addresses and arranging windows are not available on Linux".to_owned(),
+        ));
+    }
+    if matches!(command, Command::Text(_)) {
+        // Typing is a risky write action: we cannot verify the frontmost app is not
+        // one that holds secrets, so refuse it.
+        return Some(Err("typing is refused on Linux: protected-app detection is unavailable".to_owned()));
+    }
+    if let Err(error) = refuse_risky_keys(command, lock(&worker.executor).held_modifiers()) {
+        return Some(Err(error));
+    }
+
+    None
+}
+use crate::live_shared::worker_run;

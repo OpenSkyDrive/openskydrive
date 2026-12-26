@@ -13,6 +13,8 @@ mod scene;
 mod confirm;
 #[cfg(target_os = "macos")]
 mod cursor_layer;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod window;
 
@@ -21,6 +23,9 @@ pub use scene::{Scene, SceneChange, ShapeKey};
 
 #[cfg(target_os = "macos")]
 pub use handle::{OverlayHandle, install};
+
+#[cfg(target_os = "linux")]
+pub use linux::{OverlayHandle, install, request_shutdown, run_event_loop, wait_shutdown_timeout};
 
 #[cfg(target_os = "macos")]
 mod handle {

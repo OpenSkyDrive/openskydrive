@@ -21,10 +21,11 @@ carries no key, no picture and nothing about you or the session; like any reques
 GitHub your network address. `--no-update-check` turns it off.
 
 Nothing is sent anywhere else. The app keeps a log of each session on your Mac, in
-`~/Library/Logs/OpenSkyDrive` (the newest 30). It holds what was said and which commands
-ran. Text the model typed is recorded only as a length, but what you say is recorded as the
-service transcribed it, so anything you dictate is in the log. `--no-log` turns the log off.
-Pictures and audio are not stored.
+`~/Library/Logs/OpenSkyDrive` (the newest 30); on Linux it is under
+`$XDG_STATE_HOME/openskydrive` (or `~/.local/state/openskydrive`). It holds what was said and
+which commands ran. Text the model typed is recorded only as a length, but what you say is
+recorded as the service transcribed it, so anything you dictate is in the log. `--no-log`
+turns the log off. Pictures and audio are not stored.
 
 ## What the model can do
 
@@ -57,9 +58,27 @@ session running unattended, and do not run one while sensitive material is visib
   download against the checksum published beside it, which guards against a damaged
   download, not against a compromised release. macOS asks for the permissions and for
   keychain access again after each update, because the signature changes.
+- On Linux (Wayland), the protected-app guard cannot yet be enforced: a PipeWire screencast
+  stream cannot exclude windows, so a password manager or system password prompt that is
+  visible may appear in pictures. The app warns about this at session start (check the log
+  for the Wayland warning), hides its overlay around each capture, and refuses `open`,
+  `window`, `inspect` and typing outright, checking key rows between presses, since the
+  frontmost app cannot be verified. This limits but does not eliminate the risk: close
+  sensitive apps before starting a session. This gap is accepted for v1.
+- On Linux, physical-key and pointer takeover are watched by reading the keyboard and
+  pointer devices under `/dev/input` without grabbing them, which needs membership of
+  the `input` group (or root). Without that access the monitor cannot start (the session
+  log says so), so neither keyboard nor pointer takeover is caught. Pointer movement is
+  watched the same way as key presses: the portal does not report the real pointer
+  position, so takeover is detected from the physical devices rather than from where the
+  app last sent the pointer. Devices are only watched when they look like real hardware
+  (a physical path), so the assistant's own injected input is never mistaken for the
+  person; keyboards and pointers plugged in mid-session are picked up by a periodic
+  rescan. Run sessions in a controlled environment and stop the session if you need to
+  take over.
 
 ## Reporting a vulnerability
 
 Please do not open a public issue for a security problem. Use GitHub's private vulnerability
 reporting on this repository ("Security" tab, "Report a vulnerability"). Include steps to
-reproduce and the macOS version. You should get a reply within a week.
+reproduce and the macOS or Linux version. You should get a reply within a week.

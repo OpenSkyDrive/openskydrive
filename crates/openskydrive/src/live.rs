@@ -2877,12 +2877,17 @@ impl Worker {
             // not, nor that it was not when only the wait after it ended.
             let mut outcome = match (is_played, log.has_failed(), pending_choice) {
                 (false, _, _) => format!("Not played with `{drag}`: see below."),
-                (true, _, None) if let Some(piece) = made_queen_instead => format!(
-                    "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with `moves`: {} {}=Q and any reply since.",
-                    piece_word(piece),
-                    chess.borrow().recent_moves(usize::MAX),
-                    play.written().split('=').next().unwrap_or_default()
-                ),
+                (true, _, None) if made_queen_instead.is_some() => {
+                    // A let-chain in a match guard is not available on all rustc
+                    // versions this check supports; bind without unwrapping.
+                    let Some(piece) = made_queen_instead else { unreachable!("guarded by is_some() above") };
+                    format!(
+                        "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with `moves`: {} {}=Q and any reply since.",
+                        piece_word(piece),
+                        chess.borrow().recent_moves(usize::MAX),
+                        play.written().split('=').next().unwrap_or_default()
+                    )
+                }
                 (true, _, Some(piece)) => format!(
                     "Dragged with `{drag}`: the move is made once the {} is chosen in the site's promotion picker. Click it, then call again with `moves`: {} {} and any reply since.",
                     piece_word(piece),
