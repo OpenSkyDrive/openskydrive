@@ -248,7 +248,8 @@ pub fn spec(with_lessons: bool) -> (String, Value) {
     let mut description = "A chalkboard shown over the screen for teaching; only the person sees it. \
         `open` it with a title (and optionally the first step's blocks), then `add` one small step \
         at a time while you talk about it. `focus` highlights an earlier step by number, `back` \
-        takes the last step off, `clear` empties the board, `close` puts it away. `point` says which \
+        takes the last step off, `clear` empties the board but leaves it over the screen, `close` puts \
+        it away: `close` it when they ask to clear the screen. `point` says which \
         part of the board is under the person's mouse pointer and circles it; `save` keeps the board \
         as notes and a PDF in their Documents folder. `frame` shows the paused video frame (or the front \
         window) large as a step and draws `marks` on it; a `frame` right after another draws onto the \

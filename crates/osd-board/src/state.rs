@@ -419,7 +419,9 @@ pub fn describe(call: &BoardCall, reply: &PageReply) -> String {
             1 => "The last step is off; 1 step remains.".to_owned(),
             count => format!("The last step is off; {count} steps remain."),
         },
-        BoardCall::Clear => "The board is empty; the title stays.".to_owned(),
+        BoardCall::Clear => {
+            "The board is empty but still covers the screen; `close` takes it away.".to_owned()
+        }
         BoardCall::Close => "The board is closed.".to_owned(),
         BoardCall::Hit { .. } => crate::page::describe_hit(reply.hit.as_ref()),
         BoardCall::Nodes => format!("{} diagram nodes are on the board.", reply.nodes.len()),
@@ -868,7 +870,10 @@ mod edge_cases {
     fn counts_and_wording_for_back_and_the_rest() {
         assert_eq!(describe(&BoardCall::Back, &reply(0, vec![])), "The last step is off; 0 steps remain.");
         assert_eq!(describe(&BoardCall::Back, &reply(5, vec![])), "The last step is off; 5 steps remain.");
-        assert_eq!(describe(&BoardCall::Clear, &reply(0, vec![])), "The board is empty; the title stays.");
+        assert_eq!(
+            describe(&BoardCall::Clear, &reply(0, vec![])),
+            "The board is empty but still covers the screen; `close` takes it away."
+        );
     }
 
     #[test]
