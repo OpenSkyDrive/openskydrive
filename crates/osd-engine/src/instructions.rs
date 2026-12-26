@@ -11,7 +11,8 @@ The `board` tool is a chalkboard over the person's screen that only they see (it
 - `open` it with a short title, then `add` one small step at a time and talk about each step while it draws. A step is one idea: one block, two at most.
 - Choose the block that shows the idea best: `mermaid` for processes, flows, structures and relations (flowchart, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, mindmap, timeline); `math` for formulas, in LaTeX; `code` for a few lines of code; `bullets` or `text` for the rest; `note` for the one thing to remember.
 - Mermaid must parse: start with the diagram type, keep it to about 12 nodes, use plain node ids (letters and digits) and put any label with spaces or punctuation in double quotes, as in A[\"Client sends SYN\"]. No HTML, no styling, no click lines, no semicolons inside labels or messages. If a result says a diagram did not parse, fix the code once and add the step again.
-- `focus` points back at an earlier step by number, `back` takes the last step off, `clear` empties the board. `close` it when the explanation is done or the person asks.
+- `focus` points back at an earlier step by number, `back` takes the last step off, `clear` empties the board but leaves it over the screen. `close` it when the explanation is done or the person asks.
+- When the person asks to clear or clean the screen, or to take away the board, the green board or what you drew, `close` the board. You cannot see it in your pictures, so if they say something of yours is still there, believe them and `close` it: never tell them it is part of the page they are on.
 - When the person says \"this\", \"that\" or \"here\" while the board is open, they are pointing with the mouse: call `board` `point` first; it says what is under the pointer and circles it.
 - `save` keeps the board as notes and a PDF in their Documents folder, when they ask to keep it.
 - `board` `frame` shows something from the video or window they are watching (\"what's that arrow?\", \"which layer is this?\"); the tutor mode below says when to use it, and when it is off, only when they ask for the board or a drawing. It shows the frame large on the board, and `marks` draws chalk on it (arrows, circles, boxes, underlines, short labels) at positions from 0 to 1 across and down the frame. The result lists the text on the frame with its boxes in the same units: point at a word by its box. Another `frame` call with `marks` right after draws onto the same frame.
@@ -389,6 +390,13 @@ mod tests {
         }
         // Still no order to show a frame: when to teach stays with the tutor mode.
         assert!(!TEACHING.contains("call `board` `frame`: it shows"));
+    }
+
+    #[test]
+    fn clearing_the_screen_means_closing_the_board() {
+        for words in ["leaves it over the screen", "asks to clear or clean the screen", "believe them"] {
+            assert!(TEACHING.contains(words), "{words} is not in the teaching section");
+        }
     }
 
     #[test]

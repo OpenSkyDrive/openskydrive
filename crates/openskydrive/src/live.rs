@@ -50,6 +50,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+/// Said when `clear` removed the drawings while the teaching board covers the screen.
+const BOARD_STILL_SHOWN: &str = "The drawings are gone, but your teaching board still covers the person's screen: if they asked to clear the screen, call `board` with action `close` now. ";
 /// How long a `board` call waits for the page to draw and answer.
 const BOARD_WAIT: Duration = Duration::from_secs(3);
 
@@ -3685,6 +3687,13 @@ impl Worker {
     ) -> Result<(), String> {
         if command.is_annotation() {
             self.overlay.apply(command.clone());
+            // The board is not in the pictures, so the model cannot see that it is still there.
+            if matches!(command, Command::Clear { id: None })
+                && let Some(board) = &self.board
+                && board.contents(BOARD_WAIT).is_some_and(|contents| contents.is_open)
+            {
+                log.add_note(BOARD_STILL_SHOWN);
+            }
             return Ok(());
         }
         if matches!(command, Command::Stop) {

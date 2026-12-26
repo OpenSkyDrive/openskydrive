@@ -95,6 +95,7 @@ the version and date.
   measuring its cost (#85).
 
 ### Fixed
+- **Clearing the screen takes the teaching board away:** the assistant is told when its board still covers the screen after `clear`, so it closes it instead of taking it for part of the page.
 - **Escape twice and the menu's Stop now pause listening.** Before, they stopped what the
   assistant was saying and doing, but the microphone and the screen kept going to the
   model, so the next sentence started a new turn at once. Now nothing from the microphone
