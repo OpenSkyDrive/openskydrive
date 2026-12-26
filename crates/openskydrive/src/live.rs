@@ -2219,6 +2219,8 @@ struct ReadableBoard {
     name: String,
     place: osd_chess::board_finder::BoardBox,
     trust: osd_chess::board_reader::Trust,
+    /// How its squares look was logged, since its pieces could not be read.
+    is_surveyed: bool,
 }
 
 /// A chess move played whose reply is still to be seen: the board before it, and where.
@@ -2921,6 +2923,22 @@ impl Worker {
                     PositionCheck::Fits => {}
                     PositionCheck::Unknown => {
                         session_log::record("chess", "the pieces cannot be read: position not checked");
+                        // Once for each board: how it looks, to teach the reader its pieces.
+                        let is_new = self
+                            .readable_board
+                            .borrow_mut()
+                            .as_mut()
+                            .is_some_and(|readable| !std::mem::replace(&mut readable.is_surveyed, true));
+                        if is_new
+                            && let Some(survey) = osd_chess::board_reader::survey(
+                                &picture,
+                                &board,
+                                play.is_flipped,
+                                &play.before,
+                            )
+                        {
+                            session_log::record("squares", &survey);
+                        }
                         unchecked_note = "The pieces on this board could not be read, so the position was not checked against it: look at the picture. ";
                     }
                     // The game stays as it is: nothing says it is wrong.
@@ -3131,6 +3149,7 @@ impl Worker {
                 name: play.board.clone(),
                 place: *board,
                 trust: osd_chess::board_reader::Trust::default(),
+                is_surveyed: false,
             })
             .trust;
         let started = Instant::now();

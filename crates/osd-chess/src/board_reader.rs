@@ -63,13 +63,7 @@ pub fn read(picture: &Picture<'_>, board: &BoardBox, is_flipped: bool) -> Option
     }
     let side = board.size / 8.0;
     let squares = (0..64)
-        .map(|index| {
-            let (file, rank) = (index % 8, index / 8);
-            // Counted from the left and from the top of the picture.
-            let (column, row) = if is_flipped { (7 - file, rank) } else { (file, 7 - rank) };
-            let corner = (board.left + side * column as f64, board.top + side * row as f64);
-            piece_colour(picture, corner, side)
-        })
+        .map(|index| piece_colour(picture, corner_of(index, board, is_flipped), side))
         .collect::<Option<Vec<_>>>()?;
     Some(Reading { squares })
 }
@@ -79,22 +73,16 @@ pub fn read(picture: &Picture<'_>, board: &BoardBox, is_flipped: bool) -> Option
 fn piece_colour(picture: &Picture<'_>, corner: (f64, f64), side: f64) -> Option<Option<Color>> {
     let own_colour = square_colour(picture, corner, side)?;
     let (mut bright, mut dark) = (0u32, 0u32);
-    for down in 0..SAMPLES {
-        for across in 0..SAMPLES {
-            let share = |step: usize| {
-                PIECE_SPAN.0 + (PIECE_SPAN.1 - PIECE_SPAN.0) * step as f64 / (SAMPLES - 1) as f64
-            };
-            let colour = picture.colour_at(corner.0 + side * share(across), corner.1 + side * share(down))?;
-            let least = colour.into_iter().min().unwrap_or_default();
-            let most = colour.into_iter().max().unwrap_or_default();
-            if most - least > MAX_TINT || difference(colour, own_colour) <= SAME_COLOUR {
-                continue;
-            }
-            if least >= WHITE_FROM {
-                bright += 1;
-            } else if most <= BLACK_TO {
-                dark += 1;
-            }
+    for colour in piece_samples(picture, corner, side)? {
+        let least = colour.into_iter().min().unwrap_or_default();
+        let most = colour.into_iter().max().unwrap_or_default();
+        if most - least > MAX_TINT || difference(colour, own_colour) <= SAME_COLOUR {
+            continue;
+        }
+        if least >= WHITE_FROM {
+            bright += 1;
+        } else if most <= BLACK_TO {
+            dark += 1;
         }
     }
     let covered = f64::from(bright + dark);
@@ -103,6 +91,58 @@ fn piece_colour(picture: &Picture<'_>, corner: (f64, f64), side: f64) -> Option<
     }
     let is_white = f64::from(bright) >= MIN_WHITE_SHARE * covered;
     Some(Some(if is_white { Color::White } else { Color::Black }))
+}
+
+/// How each square of a board that cannot be read looks, in a line for the session log: what
+/// `position` has there (`w`, `b` or `-`), the share of the square in another colour than
+/// its own, that other colour and its own. Text, since pictures are never written. The
+/// colours are in the picture's channel order.
+pub fn survey(picture: &Picture<'_>, board: &BoardBox, is_flipped: bool, position: &Board) -> Option<String> {
+    if !picture.fits() {
+        return None;
+    }
+    let side = board.size / 8.0;
+    let mut words = Vec::with_capacity(64);
+    for square in Square::ALL {
+        let corner = corner_of(square as usize, board, is_flipped);
+        let own = square_colour(picture, corner, side)?;
+        let mut others: Vec<[u8; 3]> = piece_samples(picture, corner, side)?
+            .into_iter()
+            .filter(|colour| difference(*colour, own) > SAME_COLOUR)
+            .collect();
+        others.sort_by_key(|colour| colour.iter().map(|value| u32::from(*value)).sum::<u32>());
+        let share = others.len() * 100 / (SAMPLES * SAMPLES);
+        let hex = |[a, b, c]: [u8; 3]| format!("{a:02x}{b:02x}{c:02x}");
+        let other = others.get(others.len() / 2).map_or_else(|| "-".to_owned(), |colour| hex(*colour));
+        let expected = match position.color_on(square) {
+            None => '-',
+            Some(Color::White) => 'w',
+            Some(Color::Black) => 'b',
+        };
+        words.push(format!("{square}{expected}{share}:{other}/{}", hex(own)));
+    }
+    Some(words.join(" "))
+}
+
+/// The top left corner of the square with index `index`.
+fn corner_of(index: usize, board: &BoardBox, is_flipped: bool) -> (f64, f64) {
+    let side = board.size / 8.0;
+    let (file, rank) = (index % 8, index / 8);
+    // Counted from the left and from the top of the picture.
+    let (column, row) = if is_flipped { (7 - file, rank) } else { (file, 7 - rank) };
+    (board.left + side * column as f64, board.top + side * row as f64)
+}
+
+/// Samples of the part of the square at `corner` where a piece stands.
+fn piece_samples(picture: &Picture<'_>, corner: (f64, f64), side: f64) -> Option<Vec<[u8; 3]>> {
+    let share =
+        |step: usize| PIECE_SPAN.0 + (PIECE_SPAN.1 - PIECE_SPAN.0) * step as f64 / (SAMPLES - 1) as f64;
+    (0..SAMPLES * SAMPLES)
+        .map(|index| {
+            let (across, down) = (index % SAMPLES, index / SAMPLES);
+            picture.colour_at(corner.0 + side * share(across), corner.1 + side * share(down))
+        })
+        .collect()
 }
 
 /// A square's own colour, highlight included: the commonest one just inside its edge, where
@@ -728,5 +768,17 @@ mod tests {
             assert_eq!(seen(&first), Reply::NotYet);
             assert_eq!(seen(&now), Reply::Seen(mv(&made, "Kd7")), "{shown:?}");
         }
+    }
+
+    #[test]
+    fn a_survey_names_every_square_and_fits_a_log_entry() {
+        let board = after(&Board::default(), "e4");
+        let data = paint(&board, "", &GREEN, true);
+        let survey = survey(&picture(&data), &BOARD, true, &board).expect("a survey");
+        assert_eq!(survey.split(' ').count(), 64);
+        assert!(survey.chars().count() <= 2000, "{} characters", survey.chars().count());
+        assert!(survey.contains("e2-0:-/ebecd0"), "{survey}");
+        let e4 = survey.split(' ').find(|word| word.starts_with("e4w")).expect("e4");
+        assert!(e4.ends_with(":f9f9f9/ebecd0"), "{e4}");
     }
 }
